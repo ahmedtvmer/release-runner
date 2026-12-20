@@ -1,0 +1,15 @@
+# Copy this file to ~/.config/release-runner/config.toml
+# (or point RELEASE_RUNNER_CONFIG to your local copy) and replace
+# every placeholder with your own values. Never commit your real file.
+
+mayos_path = "/path/to/MAYOS"
+ssh_target = "deploy@203.0.113.10"
+prod_api_url = "https://api.example.invalid"
+staging_api_url = "https://staging-api.example.invalid"
+prod_web_url = "https://app.example.invalid"
+staging_web_url = "https://staging-app.example.invalid"
+github_repo = "owner/repo"
+test_lock_path = "/tmp/mayos-test.lock"
+
+# Optional. Defaults to ~/.local/state/release-runner/releases.jsonl
+release_log_path = "~/.local/state/release-runner/releases.jsonl"

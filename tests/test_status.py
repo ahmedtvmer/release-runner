@@ -1,0 +1,330 @@
+"""Tests for release_runner.status and release_runner.cli."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+
+from release_runner.cli import main
+from release_runner.config import Settings
+from release_runner.release_log import ReleaseEntry, append_entry
+from release_runner.runner import CommandResult, HttpResult
+from release_runner.status import (
+    build_server_probe_command,
+    collect_status,
+    commits_match,
+    parse_server_probe_output,
+    parse_staging_status,
+)
+from tests.fakes import FakeRunner
+
+SAMPLE_STAGING_RUNNING = "\n".join(
+    [
+        "Staging running: true",
+        "Commit: 222bbbb33334444555566667777888899990000a",
+        "Started: 2026-12-20T20:00:00Z",
+        "Auto-stops: 2026-12-20T22:00:00Z (next 15-minute timer check)",
+    ]
+)
+
+SAMPLE_STAGING_OFF = "Staging is off.\n"
+
+
+def _make_settings(tmp_path: Path) -> Settings:
+    return Settings(
+        mayos_path=tmp_path / "MAYOS",
+        ssh_target="deploy@203.0.113.10",
+        prod_api_url="https://api.example.invalid",
+        staging_api_url="https://staging-api.example.invalid",
+        prod_web_url="https://app.example.invalid",
+        staging_web_url="https://staging-app.example.invalid",
+        github_repo="owner/repo",
+        test_lock_path="/tmp/mayos-test.lock",
+        release_log_path=tmp_path / "state" / "releases.jsonl",
+    )
+
+
+def _write_config_file(path: Path, settings: Settings) -> Path:
+    lines = [
+        f'mayos_path = "{settings.mayos_path.as_posix()}"',
+        f'ssh_target = "{settings.ssh_target}"',
+        f'prod_api_url = "{settings.prod_api_url}"',
+        f'staging_api_url = "{settings.staging_api_url}"',
+        f'prod_web_url = "{settings.prod_web_url}"',
+        f'staging_web_url = "{settings.staging_web_url}"',
+        f'github_repo = "{settings.github_repo}"',
+        f'test_lock_path = "{settings.test_lock_path}"',
+        f'release_log_path = "{settings.release_log_path.as_posix()}"',
+    ]
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return path
+
+
+def test_commits_match_handles_exact_prefix_mismatch_and_unknown() -> None:
+    assert commits_match("abc1234", "abc1234") is True
+    assert commits_match("abc1234567890", "abc1234") is True
+    assert commits_match("abc1234", "def5678") is False
+    assert commits_match("abc1234", None) is None
+    assert commits_match(None, "abc1234") is None
+
+
+def test_parse_staging_status_real_formats_and_unknown_fallback() -> None:
+    assert parse_staging_status(SAMPLE_STAGING_RUNNING) == (
+        "running",
+        "2026-12-20T22:00:00Z",
+    )
+    assert parse_staging_status(SAMPLE_STAGING_OFF) == ("off", None)
+    assert parse_staging_status("Staging running: true\n") == ("running", None)
+    assert parse_staging_status("unexpected output\n") == ("unknown", None)
+    assert parse_staging_status("   \n") == ("unknown", None)
+
+
+def test_server_probe_command_checks_end_and_stopped() -> None:
+    cmd = build_server_probe_command("/tmp/mayos-test.lock")
+    assert "^(END|STOPPED)" in cmd
+
+
+def test_parse_server_probe_output_held_with_queued_commit() -> None:
+    commit_40 = "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678"
+    output = "\n".join(
+        [
+            "LOCK:held",
+            "SUM_FILE:/home/deploy/sum-b1220.txt",
+            f"SUM_LINE:QUEUED 20:04 {commit_40}",
+            "SUM_LINE:START 20:05",
+            "SUM_LINE:PY ok",
+            "DF_BEGIN",
+            "Filesystem     Size  Used Avail Capacity Mounted on",
+            "/dev/vda1      120G   78G   42G      65% /",
+            "DF_END",
+        ]
+    )
+    lock, disk = parse_server_probe_output(output)
+    assert lock.state == "held"
+    assert lock.held_by == "b1220"
+    assert lock.commit == "a1b2c3d4"
+    assert disk.available == "42G"
+    assert disk.used_percent == "65%"
+    assert disk.total == "120G"
+
+
+def test_parse_server_probe_output_held_without_queued_line() -> None:
+    output = "\n".join(
+        [
+            "LOCK:held",
+            "SUM_FILE:/home/deploy/sum-b1220.txt",
+            "SUM_LINE:START 20:05",
+            "DF_BEGIN",
+            "DF_END",
+        ]
+    )
+    lock, _disk = parse_server_probe_output(output)
+    assert lock.state == "held"
+    assert lock.held_by == "b1220"
+    assert lock.commit is None
+
+
+def test_collect_status_healthy_snapshot(tmp_path: Path) -> None:
+    settings = _make_settings(tmp_path)
+    append_entry(
+        settings.release_log_path,
+        ReleaseEntry(
+            commit="111aaaa",
+            tickets=("#1109",),
+            result="succeeded",
+            ended_at="2026-12-20T22:00:00Z",
+        ),
+    )
+
+    def handle_cmd(argv: tuple[str, ...], _cwd: Path | None, _timeout: float) -> CommandResult:
+        if argv[0] == "bash":
+            return CommandResult(argv=argv, returncode=0, stdout=SAMPLE_STAGING_RUNNING)
+        if argv[0] == "ssh":
+            stdout = (
+                "LOCK:held\n"
+                "SUM_FILE:/home/deploy/sum-b1220.txt\n"
+                "SUM_LINE:QUEUED 20:04 a1b2c3d4e5f60718293a4b5c6d7e8f9012345678\n"
+                "SUM_LINE:START 20:05\n"
+                "DF_BEGIN\n"
+                "Filesystem Size Used Avail Capacity Mounted on\n"
+                "/dev/sda1 80G 30G 50G 38% /\n"
+                "DF_END\n"
+            )
+            return CommandResult(argv=argv, returncode=0, stdout=stdout)
+        return CommandResult(argv=argv, returncode=1, stderr="unexpected command")
+
+    fake = FakeRunner(
+        http_responses={
+            f"{settings.prod_api_url}/readyz": HttpResult(
+                url=f"{settings.prod_api_url}/readyz",
+                status=200,
+                body='{"status":"ok","commit":"111aaaa"}',
+            ),
+            f"{settings.prod_web_url}/app/build.json": HttpResult(
+                url=f"{settings.prod_web_url}/app/build.json",
+                status=200,
+                body='{"commit":"111aaaa"}',
+            ),
+            f"{settings.staging_api_url}/readyz": HttpResult(
+                url=f"{settings.staging_api_url}/readyz",
+                status=200,
+                body='{"commit":"222bbbb"}',
+            ),
+            f"{settings.staging_web_url}/app/build.json": HttpResult(
+                url=f"{settings.staging_web_url}/app/build.json",
+                status=200,
+                body='{"commit":"333cccc"}',
+            ),
+        },
+        command_handler=handle_cmd,
+    )
+
+    report = collect_status(settings, fake)
+    assert report.production.server_commit == "111aaaa"
+    assert report.production.web_commit == "111aaaa"
+    assert report.production.match is True
+    assert report.staging.state == "running"
+    assert report.staging.server_commit == "222bbbb"
+    assert report.staging.web_commit == "333cccc"
+    assert report.staging.match is False
+    assert report.staging.switches_off == "2026-12-20T22:00:00Z"
+    assert report.test_lock.state == "held"
+    assert report.test_lock.held_by == "b1220"
+    assert report.test_lock.commit == "a1b2c3d4"
+    assert report.disk.available == "50G"
+    assert report.last_release is not None
+    assert report.last_release.commit == "111aaaa"
+
+    plain = report.format_plain()
+    assert "  state:         running" in plain
+    assert "  switches off:  2026-12-20T22:00:00Z" in plain
+    assert "Server test lock: held (by b1220 a1b2c3d4)" in plain
+
+
+def test_collect_status_staging_off_consistent_in_plain_and_json(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    settings = _make_settings(tmp_path)
+    cfg_path = _write_config_file(tmp_path / "config.toml", settings)
+
+    def handle_cmd(argv: tuple[str, ...], _cwd: Path | None, _timeout: float) -> CommandResult:
+        if argv[0] == "bash":
+            return CommandResult(argv=argv, returncode=0, stdout=SAMPLE_STAGING_OFF)
+        if argv[0] == "ssh":
+            return CommandResult(argv=argv, returncode=0, stdout="LOCK:free\n")
+        return CommandResult(argv=argv, returncode=1, stderr="unexpected")
+
+    fake = FakeRunner(command_handler=handle_cmd)
+
+    assert main(["--config", str(cfg_path), "status"], runner=fake) == 0
+    plain_out = capsys.readouterr().out
+    assert "  state:         off" in plain_out
+    assert "  switches off:  none" in plain_out
+
+    assert main(["--config", str(cfg_path), "status", "--json"], runner=fake) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["staging"]["state"] == "off"
+    assert payload["staging"]["switches_off"] is None
+
+
+def test_collect_status_shows_unknown_when_everything_unreachable(tmp_path: Path) -> None:
+    settings = _make_settings(tmp_path)
+    settings.release_log_path.parent.mkdir(parents=True, exist_ok=True)
+    settings.release_log_path.write_text("not-json\n", encoding="utf-8")
+
+    def failing_cmd(argv: tuple[str, ...], _cwd: Path | None, _timeout: float) -> CommandResult:
+        return CommandResult(argv=argv, returncode=124, stderr="timed out", timed_out=True)
+
+    fake = FakeRunner(http_responses={}, command_handler=failing_cmd)
+    report = collect_status(settings, fake)
+
+    assert report.production.server_commit is None
+    assert report.production.web_commit is None
+    assert report.production.match is None
+    assert report.staging.state == "unknown"
+    assert report.staging.switches_off is None
+    assert report.test_lock.state == "unknown"
+    assert report.test_lock.held_by is None
+    assert report.test_lock.commit is None
+    assert report.disk.available is None
+    assert report.last_release is None
+    assert report.last_release_error is not None
+
+    plain = report.format_plain()
+    assert "  state:         unknown" in plain
+    assert "  switches off:  unknown" in plain
+
+
+def test_cli_status_plain_and_json(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    settings = _make_settings(tmp_path)
+    cfg_path = _write_config_file(tmp_path / "config.toml", settings)
+    fake = FakeRunner(
+        http_responses={
+            f"{settings.prod_api_url}/readyz": HttpResult(
+                url=f"{settings.prod_api_url}/readyz",
+                status=200,
+                body='{"commit":"aaa1111"}',
+            ),
+            f"{settings.prod_web_url}/app/build.json": HttpResult(
+                url=f"{settings.prod_web_url}/app/build.json",
+                status=200,
+                body='{"commit":"aaa1111"}',
+            ),
+        },
+        command_handler=lambda argv, _cwd, _t: (
+            CommandResult(argv=argv, returncode=0, stdout=SAMPLE_STAGING_RUNNING)
+            if argv[0] == "bash"
+            else CommandResult(argv=argv, returncode=0, stdout="LOCK:free\n")
+        ),
+    )
+
+    rc = main(["--config", str(cfg_path), "status"], runner=fake)
+    assert rc == 0
+    plain_out = capsys.readouterr().out
+    assert "Production:" in plain_out
+    assert "aaa1111" in plain_out
+    assert "Last release:     none" in plain_out
+
+    rc = main(["status", "--config", str(cfg_path), "--json"], runner=fake)
+    assert rc == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["production"]["server_commit"] == "aaa1111"
+    assert payload["production"]["match"] is True
+    assert payload["staging"]["state"] == "running"
+    assert payload["staging"]["switches_off"] == "2026-12-20T22:00:00Z"
+    assert payload["last_release"] is None
+
+
+def test_cli_status_dry_run_makes_no_external_calls(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    settings = _make_settings(tmp_path)
+    cfg_path = _write_config_file(tmp_path / "config.toml", settings)
+    fake = FakeRunner()
+
+    rc = main(["status", "--config", str(cfg_path), "--dry-run"], runner=fake)
+    assert rc == 0
+    out = capsys.readouterr().out
+    assert "Dry run:" in out
+    assert fake.commands == []
+    assert fake.http_calls == []
+
+    rc = main(["--dry-run", "--config", str(cfg_path), "status", "--json"], runner=fake)
+    assert rc == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["dry_run"] is True
+    assert len(payload["steps"]) >= 6
+    assert fake.commands == []
+    assert fake.http_calls == []
+
+
+def test_cli_missing_config_returns_exit_code_2(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    missing = tmp_path / "missing.toml"
+    rc = main(["status", "--config", str(missing)], runner=FakeRunner())
+    assert rc == 2
+    err = capsys.readouterr().err
+    assert "Settings file not found" in err
