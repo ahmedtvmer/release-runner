@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
 import tarfile
 import threading
 import types
@@ -1193,7 +1194,10 @@ def test_failures_written_to_state_before_run_ends(tmp_path: Path) -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_cleanup_retried_on_next_worker_start_and_image_tag_read_at_start(tmp_path: Path) -> None:
+def test_cleanup_retried_on_next_worker_start_and_image_tag_read_at_start(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     root = tmp_path / "queue"
     store = sq.QueueStore(root)
     clock = FakeClock()
@@ -1234,8 +1238,11 @@ def test_cleanup_retried_on_next_worker_start_and_image_tag_read_at_start(tmp_pa
 
     docker = FakeDockerClient(run_factory=run_factory)
     docker.cleanup_should_fail = True
-    worker1 = sq.QueueWorker(store, docker, clock=clock, disk_free_fn=lambda _p: OK_DISK)
-    worker1.run_forever()
+    # Simulate root-owned files that host shutil.rmtree cannot remove.
+    with monkeypatch.context() as mp:
+        mp.setattr(sq.shutil, "rmtree", lambda *_a, **_kw: None)
+        worker1 = sq.QueueWorker(store, docker, clock=clock, disk_free_fn=lambda _p: OK_DISK)
+        worker1.run_forever()
 
     # Result is preserved even though cleanup failed, and clean is False.
     rdir = store.run_dir(view["id"])
@@ -1588,3 +1595,570 @@ def test_list_ordering_cap_resume_and_app_docker_args(
         "--file-reporter=json:/rr-report/flutter.jsonl",
         "test/home_test.dart",
     ]
+
+
+# ---------------------------------------------------------------------------
+# Correction round 1 regression tests
+# ---------------------------------------------------------------------------
+
+
+def test_worker_retries_transient_worker_lock_and_cli_always_spawns(tmp_path: Path) -> None:
+    root = tmp_path / "queue"
+    store = sq.QueueStore(root)
+    clock = FakeClock()
+    _make_archive(store.incoming_dir, "retry.tar.gz")
+    view = store.enqueue(
+        _base_request(tmp_path, label="lock-retry", archive="retry.tar.gz"),
+        clock.now(),
+    )
+
+    # Simulate a brief probe holding worker.lock that releases after two 0.25s sleeps.
+    probe_fd: list[int | None] = [sq.acquire_nonblocking_lock(store.worker_lock_path)]
+    assert probe_fd[0] is not None
+
+    def on_sleep(clk: FakeClock, _secs: float) -> None:
+        if len(clk.sleeps) == 2 and probe_fd[0] is not None:
+            sq.release_lock_fd(probe_fd[0])
+            probe_fd[0] = None
+
+    clock.on_sleep = on_sleep
+
+    def run_factory(
+        args: tuple[str, ...],
+        _out: Path,
+        _fds: tuple[int, ...],
+    ) -> FakeContainerHandle:
+        report_dir = _extract_mount_host(args, "/rr-report")
+        _write_jsonl(
+            report_dir / "events.jsonl",
+            [
+                {"event": "session_start"},
+                {"event": "collection_finish", "total": 1},
+                {
+                    "event": "test_done",
+                    "nodeid": "tests/test_sample.py::test_ok",
+                    "outcome": "passed",
+                    "message": "",
+                },
+                {"event": "session_finish", "exitstatus": 0},
+            ],
+        )
+        return FakeContainerHandle(on_poll=lambda _n: 0)
+
+    docker = FakeDockerClient(run_factory=run_factory)
+    worker = sq.QueueWorker(store, docker, clock=clock, disk_free_fn=lambda _p: OK_DISK)
+    try:
+        worker.run_forever()
+    finally:
+        if probe_fd[0] is not None:
+            sq.release_lock_fd(probe_fd[0])
+
+    assert clock.sleeps[:2] == [0.25, 0.25]
+    assert store.show_view(view["id"])["result"] == "passed"
+
+    # While worker.lock IS held, enqueue and stop-of-running still spawn a worker.
+    held_fd = sq.acquire_nonblocking_lock(store.worker_lock_path)
+    assert held_fd is not None
+    spawned: list[Path] = []
+    try:
+        _make_archive(store.incoming_dir, "enq.tar.gz")
+        req_json = json.dumps(_base_request(tmp_path, label="enq-spawn", archive="enq.tar.gz"))
+        rc_enq = sq.main(
+            ["--root", str(root), "enqueue", "--request", req_json],
+            clock=clock,
+            spawn_worker_fn=spawned.append,
+        )
+        assert rc_enq == 0
+        assert len(spawned) == 1
+
+        # Mark the newly enqueued run as running and stop it while worker.lock is held.
+        running_id = [
+            item["id"]
+            for item in store.list_views(worker_alive=True, free_bytes=OK_DISK)["runs"]
+            if item["label"] == "enq-spawn"
+        ][0]
+        st = store.read_state(running_id)
+        st["status"] = "running"
+        store.write_state(running_id, st)
+
+        rc_stop = sq.main(
+            ["--root", str(root), "stop", running_id, "--owner", "alice"],
+            clock=clock,
+            spawn_worker_fn=spawned.append,
+        )
+        assert rc_stop == 0
+        assert len(spawned) == 2
+
+        # A second worker gives up after ~5s of 0.25s retries when the lock stays held.
+        clock2 = FakeClock()
+        docker2 = FakeDockerClient()
+        sq.QueueWorker(store, docker2, clock=clock2, disk_free_fn=lambda _p: OK_DISK).run_forever()
+        assert docker2.started_runs == []
+        assert len(clock2.sleeps) == 20
+        assert all(s == 0.25 for s in clock2.sleeps)
+    finally:
+        sq.release_lock_fd(held_fd)
+
+
+def test_cleanup_removes_user_owned_files_when_docker_fails_and_uses_pull_never(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    root = tmp_path / "queue"
+    store = sq.QueueStore(root)
+    clock = FakeClock()
+    _make_archive(store.incoming_dir, "missing-img.tar.gz")
+    view = store.enqueue(
+        _base_request(tmp_path, label="missing-img", archive="missing-img.tar.gz"),
+        clock.now(),
+    )
+
+    def run_factory(
+        args: tuple[str, ...],
+        out_path: Path,
+        _fds: tuple[int, ...],
+    ) -> FakeContainerHandle:
+        assert args[:2] == ("--pull", "never")
+        out_path.write_text("Unable to find image locally\n", encoding="utf-8")
+        return FakeContainerHandle(on_poll=lambda _n: 125)
+
+    docker = FakeDockerClient(run_factory=run_factory)
+    docker.cleanup_should_fail = True
+    worker = sq.QueueWorker(store, docker, clock=clock, disk_free_fn=lambda _p: OK_DISK)
+    worker.run_forever()
+
+    rdir = store.run_dir(view["id"])
+    state = store.read_state(view["id"])
+    assert state["result"] == "never_started"
+    assert state["clean"] is True
+    assert not (rdir / "src").exists()
+    assert not (rdir / "tmp").exists()
+    assert not (rdir / "source.tar.gz").exists()
+
+    # Verify SubprocessDockerClient.cleanup_dirs also passes --pull never.
+    captured_argv: list[list[str]] = []
+
+    def fake_run(argv: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        captured_argv.append(list(argv))
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    monkeypatch.setattr(sq.subprocess, "run", fake_run)
+    real_client = sq.SubprocessDockerClient()
+    assert real_client.cleanup_dirs(rdir, "registry.invalid/mayos:v1") is True
+    assert captured_argv
+    idx = captured_argv[0].index("run")
+    assert captured_argv[0][idx + 1 : idx + 3] == ["--pull", "never"]
+
+
+def test_cpu_note_waits_for_container_id_and_says_paused(tmp_path: Path) -> None:
+    root = tmp_path / "queue"
+    store = sq.QueueStore(root)
+    clock = FakeClock()
+    _make_archive(store.incoming_dir, "delayed-id.tar.gz")
+    view1 = store.enqueue(
+        _base_request(tmp_path, label="delayed-id", archive="delayed-id.tar.gz"),
+        clock.now(),
+    )
+
+    inspect_calls = [0]
+
+    class DelayedInspectDocker(FakeDockerClient):
+        def inspect(self, container_name: str) -> sq.ContainerInspect:
+            inspect_calls[0] += 1
+            if inspect_calls[0] == 1:
+                return sq.ContainerInspect(container_id=None, oom_killed=False)
+            return sq.ContainerInspect(container_id="cid-ready", oom_killed=False)
+
+    def run_factory_1(
+        args: tuple[str, ...],
+        _out: Path,
+        _fds: tuple[int, ...],
+    ) -> FakeContainerHandle:
+        report_dir = _extract_mount_host(args, "/rr-report")
+
+        def on_poll(poll_no: int) -> int | None:
+            if poll_no == 1:
+                _write_jsonl(
+                    report_dir / "events.jsonl",
+                    [{"event": "session_start"}, {"event": "collection_finish", "total": 1}],
+                )
+                return None
+            if poll_no == 2:
+                return None
+            _write_jsonl(
+                report_dir / "events.jsonl",
+                [
+                    {
+                        "event": "test_done",
+                        "nodeid": "tests/test_sample.py::test_ok",
+                        "outcome": "passed",
+                        "message": "",
+                    },
+                    {"event": "session_finish", "exitstatus": 0},
+                ],
+            )
+            return 0
+
+        return FakeContainerHandle(on_poll=on_poll)
+
+    docker1 = DelayedInspectDocker(run_factory=run_factory_1)
+    sq.QueueWorker(
+        store,
+        docker1,
+        clock=clock,
+        disk_free_fn=lambda _p: OK_DISK,
+        cpu_usage_fn=lambda _cid: int(clock.monotonic() * 100_000),
+    ).run_forever()
+
+    summary1 = (store.run_dir(view1["id"]) / "summary.txt").read_text(encoding="utf-8")
+    assert "Could not read container CPU usage" not in summary1
+
+    # When container_id IS known and CPU is unreadable, note says "the stall guard is paused".
+    _make_archive(store.incoming_dir, "unreadable-cpu.tar.gz")
+    view2 = store.enqueue(
+        _base_request(tmp_path, label="unreadable-cpu", archive="unreadable-cpu.tar.gz"),
+        clock.now(),
+    )
+    docker2 = FakeDockerClient(run_factory=run_factory_1)
+    sq.QueueWorker(
+        store,
+        docker2,
+        clock=clock,
+        disk_free_fn=lambda _p: OK_DISK,
+        cpu_usage_fn=lambda _cid: None,
+    ).run_forever()
+
+    summary2 = (store.run_dir(view2["id"]) / "summary.txt").read_text(encoding="utf-8")
+    assert "the stall guard is paused" in summary2
+    assert "will not stop this run" not in summary2
+
+
+def test_stall_clock_resets_while_cpu_unreadable_and_forgets_old_sample(tmp_path: Path) -> None:
+    root = tmp_path / "queue"
+    store = sq.QueueStore(root)
+    clock = FakeClock()
+    _make_archive(store.incoming_dir, "gap-cpu.tar.gz")
+    view = store.enqueue(
+        _base_request(tmp_path, label="gap-cpu", archive="gap-cpu.tar.gz"),
+        clock.now(),
+    )
+
+    poll_state = [0]
+
+    def run_factory(
+        args: tuple[str, ...],
+        _out: Path,
+        _fds: tuple[int, ...],
+    ) -> FakeContainerHandle:
+        report_dir = _extract_mount_host(args, "/rr-report")
+
+        def on_poll(poll_no: int) -> int | None:
+            poll_state[0] = poll_no
+            if poll_no == 1:
+                _write_jsonl(
+                    report_dir / "events.jsonl",
+                    [{"event": "session_start"}, {"event": "collection_finish", "total": 1}],
+                )
+            if poll_no >= 133:
+                _write_jsonl(
+                    report_dir / "events.jsonl",
+                    [
+                        {
+                            "event": "test_done",
+                            "nodeid": "tests/test_sample.py::test_ok",
+                            "outcome": "passed",
+                            "message": "",
+                        },
+                        {"event": "session_finish", "exitstatus": 0},
+                    ],
+                )
+                return 0
+            return None
+
+        return FakeContainerHandle(on_poll=on_poll)
+
+    # Poll 1: readable; polls 2..130 (>10 min): unreadable; polls 131+: readable & busy.
+    def cpu_fn(_cid: str) -> int | None:
+        if poll_state[0] == 1:
+            return 100_000
+        if 2 <= poll_state[0] <= 130:
+            return None
+        return 500_000 + (poll_state[0] - 131) * 500_000
+
+    docker = FakeDockerClient(run_factory=run_factory)
+    sq.QueueWorker(
+        store,
+        docker,
+        clock=clock,
+        disk_free_fn=lambda _p: OK_DISK,
+        cpu_usage_fn=cpu_fn,
+    ).run_forever()
+
+    final = store.show_view(view["id"])
+    assert final["result"] == "passed"
+    assert docker.killed == []
+
+
+def test_errors_in_finally_recovery_and_retry_do_not_stop_worker(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    root = tmp_path / "queue"
+    store = sq.QueueStore(root)
+    clock = FakeClock()
+
+    # Two orphaned running runs.
+    orphan1 = store.enqueue(
+        _base_request(
+            tmp_path, label="orphan-1", archive=_make_archive(store.incoming_dir, "o1.tar.gz")
+        ),
+        clock.now(),
+    )
+    orphan2 = store.enqueue(
+        _base_request(
+            tmp_path, label="orphan-2", archive=_make_archive(store.incoming_dir, "o2.tar.gz")
+        ),
+        clock.now(),
+    )
+    for oid in (orphan1["id"], orphan2["id"]):
+        st = store.read_state(oid)
+        st["status"] = "running"
+        store.write_state(oid, st)
+        (store.run_dir(oid) / "src").mkdir(exist_ok=True)
+
+    # Two finished runs needing cleanup retry.
+    dirty1 = store.enqueue(
+        _base_request(
+            tmp_path, label="dirty-1", archive=_make_archive(store.incoming_dir, "d1.tar.gz")
+        ),
+        clock.now(),
+    )
+    dirty2 = store.enqueue(
+        _base_request(
+            tmp_path, label="dirty-2", archive=_make_archive(store.incoming_dir, "d2.tar.gz")
+        ),
+        clock.now(),
+    )
+    for did in (dirty1["id"], dirty2["id"]):
+        st = store.read_state(did)
+        st["status"] = "finished"
+        st["result"] = "passed"
+        st["clean"] = False
+        store.write_state(did, st)
+        (store.run_dir(did) / "src").mkdir(exist_ok=True)
+
+    # Two waiting runs: run 1 will fail summary write in finally, run 2 must still execute.
+    wait1 = store.enqueue(
+        _base_request(
+            tmp_path, label="wait-1", archive=_make_archive(store.incoming_dir, "w1.tar.gz")
+        ),
+        clock.now(),
+    )
+    clock.advance(1)
+    wait2 = store.enqueue(
+        _base_request(
+            tmp_path, label="wait-2", archive=_make_archive(store.incoming_dir, "w2.tar.gz")
+        ),
+        clock.now(),
+    )
+
+    class FlakyDocker(FakeDockerClient):
+        def rm_force(self, container_name: str) -> bool:
+            if container_name == f"rr-{orphan1['id']}":
+                raise RuntimeError("docker rm boom")
+            return super().rm_force(container_name)
+
+    def run_factory(
+        args: tuple[str, ...],
+        _out: Path,
+        _fds: tuple[int, ...],
+    ) -> FakeContainerHandle:
+        report_dir = _extract_mount_host(args, "/rr-report")
+        _write_jsonl(
+            report_dir / "events.jsonl",
+            [
+                {"event": "session_start"},
+                {"event": "collection_finish", "total": 1},
+                {
+                    "event": "test_done",
+                    "nodeid": "tests/test_sample.py::test_ok",
+                    "outcome": "passed",
+                    "message": "",
+                },
+                {"event": "session_finish", "exitstatus": 0},
+            ],
+        )
+        return FakeContainerHandle(on_poll=lambda _n: 0)
+
+    docker = FlakyDocker(run_factory=run_factory)
+    worker = sq.QueueWorker(store, docker, clock=clock, disk_free_fn=lambda _p: OK_DISK)
+
+    orig_append = sq._append_summary
+
+    def flaky_append(run_dir: Path, line: str) -> None:
+        if run_dir.name == wait1["id"] and line.startswith("RESULT "):
+            raise OSError("summary disk error")
+        orig_append(run_dir, line)
+
+    orig_cleanup = worker._cleanup_run_files
+
+    def flaky_cleanup(run_dir: Path, image: str | None) -> bool:
+        if run_dir.name == dirty1["id"]:
+            raise RuntimeError("cleanup boom")
+        return orig_cleanup(run_dir, image)
+
+    monkeypatch.setattr(sq, "_append_summary", flaky_append)
+    monkeypatch.setattr(worker, "_cleanup_run_files", flaky_cleanup)
+
+    worker.run_forever()
+
+    err = capsys.readouterr().err
+    assert "docker rm boom" in err
+    assert "cleanup boom" in err
+    assert "summary disk error" in err
+
+    assert store.show_view(orphan1["id"])["status"] == "finished"
+    assert store.show_view(orphan2["id"])["status"] == "finished"
+    assert store.read_state(dirty2["id"])["clean"] is True
+    assert store.show_view(wait1["id"])["status"] == "finished"
+    assert store.show_view(wait1["id"])["result"] == "passed"
+    assert store.show_view(wait2["id"])["status"] == "finished"
+    assert store.show_view(wait2["id"])["result"] == "passed"
+
+
+def test_pytest_usage_error_is_never_started_while_crash_is_failed(tmp_path: Path) -> None:
+    root = tmp_path / "queue"
+    store = sq.QueueStore(root)
+    clock = FakeClock()
+
+    usage_view = store.enqueue(
+        _base_request(
+            tmp_path, label="usage-err", archive=_make_archive(store.incoming_dir, "u.tar.gz")
+        ),
+        clock.now(),
+    )
+    clock.advance(1)
+    crash_view = store.enqueue(
+        _base_request(
+            tmp_path, label="crash-err", archive=_make_archive(store.incoming_dir, "c.tar.gz")
+        ),
+        clock.now(),
+    )
+
+    def run_factory(
+        args: tuple[str, ...],
+        out_path: Path,
+        _fds: tuple[int, ...],
+    ) -> FakeContainerHandle:
+        name = _extract_flag_value(args, "--name")
+        report_dir = _extract_mount_host(args, "/rr-report")
+        if name == f"rr-{usage_view['id']}":
+            out_path.write_text(
+                "ERROR: file or directory not found: tests/missing.py\n", encoding="utf-8"
+            )
+            _write_jsonl(
+                report_dir / "events.jsonl",
+                [{"event": "session_start"}, {"event": "session_finish", "exitstatus": 4}],
+            )
+            return FakeContainerHandle(on_poll=lambda _n: 4)
+        out_path.write_text("INTERNALERROR> unexpected crash\n", encoding="utf-8")
+        _write_jsonl(
+            report_dir / "events.jsonl",
+            [{"event": "session_start"}, {"event": "session_finish", "exitstatus": 3}],
+        )
+        return FakeContainerHandle(on_poll=lambda _n: 3)
+
+    docker = FakeDockerClient(run_factory=run_factory)
+    sq.QueueWorker(store, docker, clock=clock, disk_free_fn=lambda _p: OK_DISK).run_forever()
+
+    usage_final = store.show_view(usage_view["id"])
+    assert usage_final["result"] == "never_started"
+    assert "file or directory not found" in (usage_final["reason"] or "")
+
+    crash_final = store.show_view(crash_view["id"])
+    assert crash_final["result"] == "failed"
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"label": "smoke\n"},
+        {"owner": "alice\n"},
+        {"commit": f"{COMMIT_A}\n"},
+        {"tests": ["tests/test_sample.py\n"]},
+        {"kind": "app", "tests": ["test/home_test.dart\n"]},
+        {"image": "registry.invalid/mayos:v1\n"},
+        {"archive": "code.tar.gz\n"},
+        {"lock_path": "/tmp/test.lock\n"},
+        {"image_tag_file": "/tmp/tag.env\n"},
+    ],
+)
+def test_validation_rejects_trailing_newlines(
+    tmp_path: Path,
+    overrides: dict[str, Any],
+) -> None:
+    req = _base_request(tmp_path)
+    req.update(overrides)
+    with pytest.raises(sq.QueueError):
+        sq.validate_request(req)
+
+    with pytest.raises(sq.QueueError):
+        sq.validate_run_id("20261221-120000-smoke-abcd\n")
+
+
+def test_pruning_keeps_uncleaned_old_runs_and_deletes_old_corrupt_dirs(tmp_path: Path) -> None:
+    root = tmp_path / "queue"
+    store = sq.QueueStore(root)
+    clock = FakeClock()
+    old_time = clock.now() - timedelta(days=20)
+
+    # Old finished run with clean=False must NOT be deleted.
+    uncleaned_view = store.enqueue(
+        _base_request(
+            tmp_path, label="old-dirty", archive=_make_archive(store.incoming_dir, "od.tar.gz")
+        ),
+        old_time,
+    )
+    st_dirty = store.read_state(uncleaned_view["id"])
+    st_dirty["status"] = "finished"
+    st_dirty["result"] = "passed"
+    st_dirty["finished_at"] = sq.format_utc(old_time)
+    st_dirty["clean"] = False
+    store.write_state(uncleaned_view["id"], st_dirty)
+
+    # Old finished run with clean=True MUST be deleted.
+    cleaned_view = store.enqueue(
+        _base_request(
+            tmp_path, label="old-clean", archive=_make_archive(store.incoming_dir, "oc.tar.gz")
+        ),
+        old_time,
+    )
+    st_clean = store.read_state(cleaned_view["id"])
+    st_clean["status"] = "finished"
+    st_clean["result"] = "passed"
+    st_clean["finished_at"] = sq.format_utc(old_time)
+    st_clean["clean"] = True
+    store.write_state(cleaned_view["id"], st_clean)
+
+    # Corrupt run folder (no state.json) older than 24h MUST be deleted.
+    old_corrupt = store.runs_dir / "20261201-120000-corrupt-1234"
+    old_corrupt.mkdir(parents=True)
+    old_epoch = (clock.now() - timedelta(hours=30)).timestamp()
+    os.utime(old_corrupt, (old_epoch, old_epoch))
+
+    # Recent corrupt run folder (< 24h) must be kept.
+    new_corrupt = store.runs_dir / "20261221-110000-corrupt-5678"
+    new_corrupt.mkdir(parents=True)
+    (new_corrupt / "request.json").write_text("{bad json", encoding="utf-8")
+    new_epoch = (clock.now() - timedelta(hours=2)).timestamp()
+    os.utime(new_corrupt, (new_epoch, new_epoch))
+
+    docker = FakeDockerClient()
+    worker = sq.QueueWorker(store, docker, clock=clock, disk_free_fn=lambda _p: OK_DISK)
+    worker._prune_old_entries()
+
+    assert store.run_dir(uncleaned_view["id"]).exists()
+    assert not store.run_dir(cleaned_view["id"]).exists()
+    assert not old_corrupt.exists()
+    assert new_corrupt.exists()

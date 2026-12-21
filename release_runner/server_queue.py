@@ -34,6 +34,8 @@ DEFAULT_ROOT = Path.home() / ".release-runner"
 MIN_FREE_DISK_BYTES = 12 * 1024 * 1024 * 1024  # 12 GiB
 POLL_INTERVAL_SECONDS = 5.0
 LOCK_RETRY_SECONDS = 5.0
+WORKER_LOCK_RETRY_SECONDS = 0.25
+WORKER_LOCK_WAIT_SECONDS = 5.0
 STALL_TIMEOUT_SECONDS = 600.0  # 10 minutes
 STALL_CPU_MIN_RATIO = 0.02  # 2% of one CPU core
 MAX_FINISHED_IN_LIST = 10
@@ -41,6 +43,7 @@ MAX_FAILURE_LINE_CHARS = 300
 MAX_REASON_LINE_CHARS = 300
 RETENTION_FINISHED_DAYS = 14
 RETENTION_INCOMING_HOURS = 24
+RETENTION_CORRUPT_RUN_HOURS = 24
 DOCKER_CMD_TIMEOUT_SECONDS = 60.0
 DOCKER_CLEANUP_TIMEOUT_SECONDS = 120.0
 
@@ -330,6 +333,8 @@ class SubprocessDockerClient:
             "-n",
             "docker",
             "run",
+            "--pull",
+            "never",
             "--rm",
             "--network",
             "none",
@@ -482,7 +487,7 @@ def read_cgroup_cpu_usec(container_id: str) -> int | None:
 
 
 def _is_abs_path(value: str) -> bool:
-    if not value or "\x00" in value:
+    if not value or "\x00" in value or "\n" in value or "\r" in value:
         return False
     if ".." in Path(value).parts:
         return False
@@ -499,14 +504,14 @@ def _image_has_tag(image: str) -> bool:
 
 def validate_run_id(run_id: str) -> str:
     """Validate a run id before using it in any path."""
-    if not isinstance(run_id, str) or not RUN_ID_RE.match(run_id):
+    if not isinstance(run_id, str) or not RUN_ID_RE.fullmatch(run_id):
         raise QueueError(f"Invalid run id: {run_id!r}.")
     return run_id
 
 
 def validate_owner(owner: str) -> str:
     """Validate an owner name."""
-    if not isinstance(owner, str) or not OWNER_RE.match(owner):
+    if not isinstance(owner, str) or not OWNER_RE.fullmatch(owner):
         raise QueueError(f"Invalid owner name: {owner!r}.")
     return owner
 
@@ -517,7 +522,7 @@ def _validate_test_name(kind: str, test_name: Any) -> str:
     if test_name.startswith("-"):
         raise QueueError(f"Invalid test name: {test_name!r}.")
     pattern = PYTHON_TEST_RE if kind == "python" else APP_TEST_RE
-    if not pattern.match(test_name):
+    if not pattern.fullmatch(test_name):
         raise QueueError(f"Invalid {kind} test name: {test_name!r}.")
     file_part = test_name.split("::", 1)[0]
     if ".." in file_part.split("/"):
@@ -531,15 +536,15 @@ def validate_request(raw: Any) -> dict[str, Any]:
         raise QueueError("Request must be a JSON object.")
 
     label = raw.get("label")
-    if not isinstance(label, str) or not LABEL_RE.match(label):
+    if not isinstance(label, str) or not LABEL_RE.fullmatch(label):
         raise QueueError("Request 'label' must match ^[A-Za-z0-9][A-Za-z0-9._-]{0,39}$.")
 
     owner = raw.get("owner")
-    if not isinstance(owner, str) or not OWNER_RE.match(owner):
+    if not isinstance(owner, str) or not OWNER_RE.fullmatch(owner):
         raise QueueError("Request 'owner' must match ^[A-Za-z0-9][A-Za-z0-9._-]{0,39}$.")
 
     commit = raw.get("commit")
-    if not isinstance(commit, str) or not COMMIT_RE.match(commit):
+    if not isinstance(commit, str) or not COMMIT_RE.fullmatch(commit):
         raise QueueError("Request 'commit' must be 40 lowercase hex characters.")
 
     kind = raw.get("kind")
@@ -566,6 +571,8 @@ def validate_request(raw: Any) -> dict[str, Any]:
         or "/" in archive
         or "\\" in archive
         or "\x00" in archive
+        or "\n" in archive
+        or "\r" in archive
         or archive in {".", ".."}
         or ".." in Path(archive).parts
     ):
@@ -584,7 +591,7 @@ def validate_request(raw: Any) -> dict[str, Any]:
     image = raw.get("image")
     if (
         not isinstance(image, str)
-        or not IMAGE_RE.match(image)
+        or not IMAGE_RE.fullmatch(image)
         or ".." in image
         or image.startswith("-")
     ):
@@ -619,10 +626,10 @@ def resolve_image_tag(image: str, image_tag_file: str | None) -> str:
     tag: str | None = None
     for raw_line in text.splitlines():
         line = raw_line.strip()
-        match = IMAGE_TAG_LINE_RE.match(line)
+        match = IMAGE_TAG_LINE_RE.fullmatch(line)
         if match:
             candidate = match.group(1).strip().strip('"').strip("'")
-            if IMAGE_TAG_RE.match(candidate):
+            if IMAGE_TAG_RE.fullmatch(candidate):
                 tag = candidate
                 break
     if not tag:
@@ -897,6 +904,18 @@ def _append_summary(run_dir: Path, line: str) -> None:
         fh.flush()
 
 
+def _log_worker_error(message: str) -> None:
+    with contextlib.suppress(OSError):
+        print(message, file=sys.stderr, flush=True)
+
+
+def _safe_append_summary(run_dir: Path, line: str) -> None:
+    try:
+        _append_summary(run_dir, line)
+    except OSError as exc:
+        _log_worker_error(f"Could not write summary for {run_dir.name}: {exc}")
+
+
 class QueueStore:
     """Manages the queue directory layout, locking, and state files."""
 
@@ -933,7 +952,7 @@ class QueueStore:
             return []
         ids: list[str] = []
         for entry in self.runs_dir.iterdir():
-            if entry.is_dir() and RUN_ID_RE.match(entry.name):
+            if entry.is_dir() and RUN_ID_RE.fullmatch(entry.name):
                 ids.append(entry.name)
         return sorted(ids)
 
@@ -1161,10 +1180,20 @@ class QueueWorker:
         self.cpu_usage_fn = cpu_usage_fn
         self.max_wait_cycles = max_wait_cycles
 
+    def _acquire_worker_lock(self) -> int | None:
+        deadline = self.clock.monotonic() + WORKER_LOCK_WAIT_SECONDS
+        while True:
+            fd = acquire_nonblocking_lock(self.store.worker_lock_path)
+            if fd is not None:
+                return fd
+            if self.clock.monotonic() >= deadline:
+                return None
+            self.clock.sleep(WORKER_LOCK_RETRY_SECONDS)
+
     def run_forever(self) -> None:
         """Acquire worker.lock, recover/clean/prune, and process runs until empty."""
         self.store.ensure_layout()
-        worker_fd = acquire_nonblocking_lock(self.store.worker_lock_path)
+        worker_fd = self._acquire_worker_lock()
         if worker_fd is None:
             return
 
@@ -1257,22 +1286,34 @@ class QueueWorker:
 
         for request, state in running:
             run_id = state["id"]
-            rdir = self.store.run_dir(run_id)
-            container_name = f"rr-{run_id}"
-            self.docker.rm_force(container_name)
-            cleanup_image = self._cleanup_image_for(request, state)
-            clean_ok = self._cleanup_run_files(rdir, cleanup_image)
-            reason = "The queue worker ended while this run was active."
-            _append_summary(rdir, f"RESULT stopped - {reason}")
-            with file_lock(self.store.queue_lock_path):
-                latest = self.store.read_state(run_id)
-                latest["status"] = "finished"
-                latest["result"] = "stopped"
-                latest["reason"] = reason
-                latest["finished_at"] = format_utc(self.clock.now())
-                latest["waiting_for"] = None
-                latest["clean"] = clean_ok
-                self.store.write_state(run_id, latest)
+            try:
+                rdir = self.store.run_dir(run_id)
+                container_name = f"rr-{run_id}"
+                try:
+                    self.docker.rm_force(container_name)
+                except Exception as exc:
+                    _log_worker_error(
+                        f"Could not remove orphaned container {container_name}: {exc}"
+                    )
+                clean_ok = False
+                try:
+                    cleanup_image = self._cleanup_image_for(request, state)
+                    clean_ok = self._cleanup_run_files(rdir, cleanup_image)
+                except Exception as exc:
+                    _log_worker_error(f"Could not clean orphaned run {run_id}: {exc}")
+                reason = "The queue worker ended while this run was active."
+                _safe_append_summary(rdir, f"RESULT stopped - {reason}")
+                with file_lock(self.store.queue_lock_path):
+                    latest = self.store.read_state(run_id)
+                    latest["status"] = "finished"
+                    latest["result"] = "stopped"
+                    latest["reason"] = reason
+                    latest["finished_at"] = format_utc(self.clock.now())
+                    latest["waiting_for"] = None
+                    latest["clean"] = clean_ok
+                    self.store.write_state(run_id, latest)
+            except Exception as exc:
+                _log_worker_error(f"Could not recover orphaned run {run_id}: {exc}")
 
     def _retry_failed_cleanups(self) -> None:
         with file_lock(self.store.queue_lock_path):
@@ -1284,31 +1325,48 @@ class QueueWorker:
 
         for request, state in uncleaned:
             run_id = state["id"]
-            rdir = self.store.run_dir(run_id)
-            cleanup_image = self._cleanup_image_for(request, state)
-            if self._cleanup_run_files(rdir, cleanup_image):
-                with file_lock(self.store.queue_lock_path):
-                    latest = self.store.read_state(run_id)
-                    latest["clean"] = True
-                    self.store.write_state(run_id, latest)
+            try:
+                rdir = self.store.run_dir(run_id)
+                cleanup_image = self._cleanup_image_for(request, state)
+                if self._cleanup_run_files(rdir, cleanup_image):
+                    with file_lock(self.store.queue_lock_path):
+                        latest = self.store.read_state(run_id)
+                        latest["clean"] = True
+                        self.store.write_state(run_id, latest)
+            except Exception as exc:
+                _log_worker_error(f"Could not retry cleanup for run {run_id}: {exc}")
 
     def _prune_old_entries(self) -> None:
         now = self.clock.now()
         run_cutoff = now - timedelta(days=RETENTION_FINISHED_DAYS)
+        corrupt_cutoff = now - timedelta(hours=RETENTION_CORRUPT_RUN_HOURS)
         incoming_cutoff = now - timedelta(hours=RETENTION_INCOMING_HOURS)
 
         with file_lock(self.store.queue_lock_path):
-            all_runs = self.store.load_all_runs()
-            for _, state in all_runs:
-                if state.get("status") != "finished":
-                    continue
-                finished_dt = parse_utc(state.get("finished_at"))
-                rdir = self.store.run_dir(state["id"])
-                if finished_dt is None:
-                    with contextlib.suppress(OSError):
-                        finished_dt = datetime.fromtimestamp(rdir.stat().st_mtime, UTC)
-                if finished_dt is not None and finished_dt < run_cutoff:
-                    shutil.rmtree(rdir, ignore_errors=True)
+            if self.store.runs_dir.is_dir():
+                for entry in list(self.store.runs_dir.iterdir()):
+                    if not entry.is_dir() or not RUN_ID_RE.fullmatch(entry.name):
+                        continue
+                    try:
+                        self.store.read_request(entry.name)
+                        state = self.store.read_state(entry.name)
+                    except QueueError:
+                        try:
+                            mtime = datetime.fromtimestamp(entry.stat().st_mtime, UTC)
+                        except OSError:
+                            continue
+                        if mtime < corrupt_cutoff:
+                            shutil.rmtree(entry, ignore_errors=True)
+                        continue
+
+                    if state.get("status") != "finished" or state.get("clean") is not True:
+                        continue
+                    finished_dt = parse_utc(state.get("finished_at"))
+                    if finished_dt is None:
+                        with contextlib.suppress(OSError):
+                            finished_dt = datetime.fromtimestamp(entry.stat().st_mtime, UTC)
+                    if finished_dt is not None and finished_dt < run_cutoff:
+                        shutil.rmtree(entry, ignore_errors=True)
 
         if self.store.incoming_dir.is_dir():
             for entry in list(self.store.incoming_dir.iterdir()):
@@ -1338,7 +1396,7 @@ class QueueWorker:
     def _cleanup_run_files(self, run_dir: Path, image: str | None) -> bool:
         """Delete src/, tmp/, and source.tar.gz inside ``run_dir``."""
         resolved_dir = run_dir.resolve()
-        if resolved_dir.parent != self.store.runs_dir.resolve() or not RUN_ID_RE.match(
+        if resolved_dir.parent != self.store.runs_dir.resolve() or not RUN_ID_RE.fullmatch(
             resolved_dir.name
         ):
             return False
@@ -1347,25 +1405,19 @@ class QueueWorker:
         tmp_dir = resolved_dir / "tmp"
         archive_path = resolved_dir / "source.tar.gz"
 
-        docker_ok = True
-        if src_dir.exists() or tmp_dir.exists():
-            docker_ok = self.docker.cleanup_dirs(resolved_dir, image) if image else False
+        if (src_dir.exists() or tmp_dir.exists()) and image:
+            with contextlib.suppress(Exception):
+                self.docker.cleanup_dirs(resolved_dir, image)
 
-        if docker_ok:
-            for directory in (src_dir, tmp_dir):
-                if directory.exists():
-                    shutil.rmtree(directory, ignore_errors=True)
+        for directory in (src_dir, tmp_dir):
+            if directory.exists():
+                shutil.rmtree(directory, ignore_errors=True)
 
         if archive_path.exists():
             with contextlib.suppress(OSError):
                 archive_path.unlink()
 
-        return (
-            docker_ok
-            and not src_dir.exists()
-            and not tmp_dir.exists()
-            and not archive_path.exists()
-        )
+        return not src_dir.exists() and not tmp_dir.exists() and not archive_path.exists()
 
     def _execute_run(
         self,
@@ -1450,27 +1502,37 @@ class QueueWorker:
             result = "stopped" if tracker.progress.session_started else "never_started"
             reason = str(exc).strip()[:MAX_REASON_LINE_CHARS] or "Unexpected worker error."
         finally:
-            self.docker.rm_force(container_name)
-            clean_ok = self._cleanup_run_files(
-                rdir, resolved_image or self._cleanup_image_for(request, state)
-            )
+            try:
+                self.docker.rm_force(container_name)
+            except Exception as exc:
+                _log_worker_error(f"Could not remove container {container_name}: {exc}")
+            clean_ok = False
+            try:
+                clean_ok = self._cleanup_run_files(
+                    rdir, resolved_image or self._cleanup_image_for(request, state)
+                )
+            except Exception as exc:
+                _log_worker_error(f"Could not clean run {run_id}: {exc}")
             summary_tail = f" - {reason}" if reason else ""
-            _append_summary(rdir, f"RESULT {result}{summary_tail}")
-            with file_lock(self.store.queue_lock_path):
-                latest = self.store.read_state(run_id)
-                latest["status"] = "finished"
-                latest["result"] = result
-                latest["reason"] = reason
-                latest["finished_at"] = format_utc(self.clock.now())
-                latest["waiting_for"] = None
-                latest["done"] = tracker.progress.done
-                latest["total"] = tracker.progress.total
-                latest["failures"] = list(tracker.progress.failures)
-                latest["last_test"] = tracker.progress.last_test
-                latest["clean"] = clean_ok
-                if resolved_image:
-                    latest["resolved_image"] = resolved_image
-                self.store.write_state(run_id, latest)
+            _safe_append_summary(rdir, f"RESULT {result}{summary_tail}")
+            try:
+                with file_lock(self.store.queue_lock_path):
+                    latest = self.store.read_state(run_id)
+                    latest["status"] = "finished"
+                    latest["result"] = result
+                    latest["reason"] = reason
+                    latest["finished_at"] = format_utc(self.clock.now())
+                    latest["waiting_for"] = None
+                    latest["done"] = tracker.progress.done
+                    latest["total"] = tracker.progress.total
+                    latest["failures"] = list(tracker.progress.failures)
+                    latest["last_test"] = tracker.progress.last_test
+                    latest["clean"] = clean_ok
+                    if resolved_image:
+                        latest["resolved_image"] = resolved_image
+                    self.store.write_state(run_id, latest)
+            except Exception as exc:
+                _log_worker_error(f"Could not record final state for {run_id}: {exc}")
 
     def _unpack_archive(self, archive_path: Path, src_dir: Path) -> None:
         if not archive_path.is_file():
@@ -1544,6 +1606,7 @@ class QueueWorker:
                 self._sync_tracker(run_id, rdir, state, tracker)
                 return self._classify_finished_run(
                     container_name=container_name,
+                    kind=request["kind"],
                     exit_code=exit_code,
                     progress=tracker.progress,
                     output_path=output_path,
@@ -1586,35 +1649,42 @@ class QueueWorker:
                 inspected = self.docker.inspect(container_name)
                 container_id = inspected.container_id
 
-            cpu_usec = self.cpu_usage_fn(container_id) if container_id else None
-            if cpu_usec is None:
-                if not cpu_unreadable_noted:
-                    cpu_unreadable_noted = True
-                    _append_summary(
-                        rdir,
-                        "NOTE: Could not read container CPU usage; "
-                        "stall guard will not stop this run.",
-                    )
+            if container_id is None:
+                last_activity_at = now_mono
+                prev_cpu_usec = None
+                prev_cpu_time = None
             else:
-                if prev_cpu_usec is not None and prev_cpu_time is not None:
-                    elapsed_usec = (now_mono - prev_cpu_time) * 1_000_000.0
-                    delta_usec = cpu_usec - prev_cpu_usec
-                    if elapsed_usec > 0 and (delta_usec / elapsed_usec) >= STALL_CPU_MIN_RATIO:
-                        last_activity_at = now_mono
-                prev_cpu_usec = cpu_usec
-                prev_cpu_time = now_mono
+                cpu_usec = self.cpu_usage_fn(container_id)
+                if cpu_usec is None:
+                    if not cpu_unreadable_noted:
+                        cpu_unreadable_noted = True
+                        _safe_append_summary(
+                            rdir,
+                            "NOTE: Could not read container CPU usage; the stall guard is paused.",
+                        )
+                    last_activity_at = now_mono
+                    prev_cpu_usec = None
+                    prev_cpu_time = None
+                else:
+                    if prev_cpu_usec is not None and prev_cpu_time is not None:
+                        elapsed_usec = (now_mono - prev_cpu_time) * 1_000_000.0
+                        delta_usec = cpu_usec - prev_cpu_usec
+                        if elapsed_usec > 0 and (delta_usec / elapsed_usec) >= STALL_CPU_MIN_RATIO:
+                            last_activity_at = now_mono
+                    prev_cpu_usec = cpu_usec
+                    prev_cpu_time = now_mono
 
-                if (now_mono - last_activity_at) >= STALL_TIMEOUT_SECONDS:
-                    self.docker.kill(container_name)
-                    with contextlib.suppress(Exception):
-                        handle.wait(timeout=DOCKER_CMD_TIMEOUT_SECONDS)
-                    self._sync_tracker(run_id, rdir, state, tracker)
-                    last_label = tracker.progress.last_test or "none"
-                    return (
-                        "stopped",
-                        f"No output and no CPU use for 10 minutes. "
-                        f"Last finished test: {last_label}.",
-                    )
+                    if (now_mono - last_activity_at) >= STALL_TIMEOUT_SECONDS:
+                        self.docker.kill(container_name)
+                        with contextlib.suppress(Exception):
+                            handle.wait(timeout=DOCKER_CMD_TIMEOUT_SECONDS)
+                        self._sync_tracker(run_id, rdir, state, tracker)
+                        last_label = tracker.progress.last_test or "none"
+                        return (
+                            "stopped",
+                            f"No output and no CPU use for 10 minutes. "
+                            f"Last finished test: {last_label}.",
+                        )
 
             self.clock.sleep(POLL_INTERVAL_SECONDS)
 
@@ -1622,6 +1692,7 @@ class QueueWorker:
         self,
         *,
         container_name: str,
+        kind: str,
         exit_code: int,
         progress: RunProgress,
         output_path: Path,
@@ -1630,11 +1701,18 @@ class QueueWorker:
         if inspected.oom_killed:
             return "failed", "The run ran out of memory."
 
+        usage_error = (
+            kind == "python"
+            and (exit_code == 4 or progress.exit_status == 4)
+            and progress.done == 0
+            and not progress.failures
+        )
         no_tests_collected = (
             progress.exit_status == 5
+            or (kind == "python" and exit_code == 5)
             or (progress.total == 0 and progress.done == 0 and not progress.failures)
         )
-        if not progress.session_started or no_tests_collected:
+        if not progress.session_started or usage_error or no_tests_collected:
             last_line = _last_non_empty_line(output_path)
             if last_line:
                 return "never_started", f"Tests never started: {last_line}"[:MAX_REASON_LINE_CHARS]
@@ -1669,6 +1747,8 @@ def _build_docker_run_args(
         CONTAINER_MEMORY_PYTHON if request["kind"] == "python" else CONTAINER_MEMORY_APP
     )
     args = [
+        "--pull",
+        "never",
         "--name",
         container_name,
         "--cpus",
@@ -1827,8 +1907,7 @@ def main(
             except json.JSONDecodeError as exc:
                 raise QueueError(f"Invalid JSON in --request: {exc}") from exc
             view = store.enqueue(raw_request, active_clock.now())
-            if not is_file_locked(store.worker_lock_path):
-                spawn_worker_fn(store.root)
+            spawn_worker_fn(store.root)
             print(json.dumps(view, indent=2))
             return 0
 
@@ -1863,7 +1942,7 @@ def main(
 
         if args.command == "stop":
             message, ensure_worker = store.stop_run(args.id, args.owner, active_clock.now())
-            if ensure_worker and not is_file_locked(store.worker_lock_path):
+            if ensure_worker:
                 spawn_worker_fn(store.root)
             print(message)
             return 0
