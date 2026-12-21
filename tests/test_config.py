@@ -35,6 +35,14 @@ def _write_toml(path: Path, data: dict[str, object]) -> Path:
         if isinstance(value, str):
             escaped = value.replace("\\", "\\\\").replace('"', '\\"')
             lines.append(f'{key} = "{escaped}"')
+        elif isinstance(value, list):
+            items = ", ".join(
+                f'"{item.replace("\\", "\\\\").replace(chr(34), chr(92) + chr(34))}"'
+                if isinstance(item, str)
+                else str(item)
+                for item in value
+            )
+            lines.append(f"{key} = [{items}]")
         else:
             lines.append(f"{key} = {value}")
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
@@ -102,6 +110,12 @@ def test_missing_required_field_names_field(tmp_path: Path, missing_key: str) ->
         ("test_lock_path", "relative/path.lock"),
         ("mayos_path", 123),
         ("release_log_path", ""),
+        ("test_queue_path", "relative/queue"),
+        ("test_python_image", "-bad-image"),
+        ("test_python_image_tag_file", "~/relative/tag.env"),
+        ("test_app_image", "bad image"),
+        ("test_extra_files", ["/abs/path.txt"]),
+        ("test_extra_files", ["../escape.txt"]),
     ],
 )
 def test_invalid_field_names_field(tmp_path: Path, key: str, bad_value: object) -> None:
@@ -110,3 +124,28 @@ def test_invalid_field_names_field(tmp_path: Path, key: str, bad_value: object) 
     cfg = _write_toml(tmp_path / "config.toml", data)
     with pytest.raises(ConfigError, match=key):
         load_settings(path=cfg)
+
+
+def test_test_queue_optional_defaults_and_extra_files_require_data_path(tmp_path: Path) -> None:
+    cfg = _write_toml(tmp_path / "config.toml", VALID_CONFIG_DATA)
+    settings = load_settings(path=cfg)
+    assert settings.test_queue_path == "~/.release-runner"
+    assert settings.test_python_image == "mayos-api"
+    assert settings.test_python_image_tag_file is None
+    assert settings.test_app_image is None
+    assert settings.test_data_path is None
+    assert settings.test_extra_files == ()
+
+    bad_extra: dict[str, object] = dict(VALID_CONFIG_DATA)
+    bad_extra["test_extra_files"] = ["data/private.json"]
+    cfg_bad = _write_toml(tmp_path / "bad_extra.toml", bad_extra)
+    with pytest.raises(ConfigError, match="test_data_path"):
+        load_settings(path=cfg_bad)
+
+    good_extra: dict[str, object] = dict(VALID_CONFIG_DATA)
+    good_extra["test_data_path"] = "/home/user/test-data"
+    good_extra["test_extra_files"] = ["data/private.json"]
+    cfg_good = _write_toml(tmp_path / "good_extra.toml", good_extra)
+    loaded = load_settings(path=cfg_good)
+    assert loaded.test_data_path == Path("/home/user/test-data")
+    assert loaded.test_extra_files == ("data/private.json",)

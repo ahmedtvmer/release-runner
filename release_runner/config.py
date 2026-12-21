@@ -12,6 +12,10 @@ from urllib.parse import urlparse
 CONFIG_ENV_VAR = "RELEASE_RUNNER_CONFIG"
 
 
+DEFAULT_TEST_QUEUE_PATH = "~/.release-runner"
+DEFAULT_TEST_PYTHON_IMAGE = "mayos-api"
+
+
 class ConfigError(ValueError):
     """Raised when settings cannot be loaded or fail validation."""
 
@@ -29,6 +33,12 @@ class Settings:
     github_repo: str
     test_lock_path: str
     release_log_path: Path
+    test_queue_path: str = DEFAULT_TEST_QUEUE_PATH
+    test_python_image: str = DEFAULT_TEST_PYTHON_IMAGE
+    test_python_image_tag_file: str | None = None
+    test_app_image: str | None = None
+    test_data_path: Path | None = None
+    test_extra_files: tuple[str, ...] = ()
 
 
 def default_config_path() -> Path:
@@ -92,7 +102,52 @@ def _validate_remote_path(value: str, key: str, source: Path) -> str:
     _validate_no_whitespace(value, key, source)
     if not (value.startswith("/") or value.startswith("~")):
         raise ConfigError(f"Invalid setting '{key}' in {source}: must start with '/' or '~'")
+    if ".." in Path(value).parts:
+        raise ConfigError(f"Invalid setting '{key}' in {source}: must not contain '..'")
     return value
+
+
+def _validate_absolute_remote_path(value: str, key: str, source: Path) -> str:
+    _validate_no_whitespace(value, key, source)
+    if not value.startswith("/"):
+        raise ConfigError(f"Invalid setting '{key}' in {source}: must be an absolute path")
+    if ".." in Path(value).parts:
+        raise ConfigError(f"Invalid setting '{key}' in {source}: must not contain '..'")
+    return value
+
+
+def _validate_docker_image(value: str, key: str, source: Path) -> str:
+    _validate_no_whitespace(value, key, source)
+    if value.startswith("-") or ".." in value:
+        raise ConfigError(f"Invalid setting '{key}' in {source}: not a valid Docker image name")
+    return value
+
+
+def _validate_extra_files(raw: object, source: Path) -> tuple[str, ...]:
+    if not isinstance(raw, list):
+        raise ConfigError(
+            f"Invalid setting 'test_extra_files' in {source}: must be a list of relative paths"
+        )
+    cleaned: list[str] = []
+    for item in raw:
+        if not isinstance(item, str) or not item.strip():
+            raise ConfigError(
+                f"Invalid setting 'test_extra_files' in {source}: entries must be non-empty strings"
+            )
+        rel = item.strip()
+        if (
+            rel.startswith("/")
+            or rel.startswith("\\")
+            or "\\" in rel
+            or Path(rel).is_absolute()
+            or ".." in Path(rel).parts
+        ):
+            raise ConfigError(
+                f"Invalid setting 'test_extra_files' in {source}: "
+                f"{rel!r} must be a relative path without '..'"
+            )
+        cleaned.append(rel)
+    return tuple(cleaned)
 
 
 def load_settings(
@@ -142,6 +197,55 @@ def load_settings(
     else:
         release_log_path = default_release_log_path()
 
+    if "test_queue_path" in data:
+        raw_queue = _validate_remote_path(
+            _require_string(data, "test_queue_path", config_path),
+            "test_queue_path",
+            config_path,
+        )
+        test_queue_path = raw_queue.rstrip("/") or "/"
+    else:
+        test_queue_path = DEFAULT_TEST_QUEUE_PATH
+
+    if "test_python_image" in data:
+        test_python_image = _validate_docker_image(
+            _require_string(data, "test_python_image", config_path),
+            "test_python_image",
+            config_path,
+        )
+    else:
+        test_python_image = DEFAULT_TEST_PYTHON_IMAGE
+
+    test_python_image_tag_file: str | None = None
+    if "test_python_image_tag_file" in data:
+        test_python_image_tag_file = _validate_absolute_remote_path(
+            _require_string(data, "test_python_image_tag_file", config_path),
+            "test_python_image_tag_file",
+            config_path,
+        )
+
+    test_app_image: str | None = None
+    if "test_app_image" in data:
+        test_app_image = _validate_docker_image(
+            _require_string(data, "test_app_image", config_path),
+            "test_app_image",
+            config_path,
+        )
+
+    test_data_path: Path | None = None
+    if "test_data_path" in data:
+        data_path_str = _require_string(data, "test_data_path", config_path)
+        test_data_path = Path(data_path_str).expanduser()
+
+    test_extra_files: tuple[str, ...] = ()
+    if "test_extra_files" in data:
+        test_extra_files = _validate_extra_files(data["test_extra_files"], config_path)
+        if test_extra_files and test_data_path is None:
+            raise ConfigError(
+                f"Setting 'test_data_path' is required in {config_path} "
+                "when 'test_extra_files' is set"
+            )
+
     return Settings(
         mayos_path=Path(mayos_path_str).expanduser(),
         ssh_target=ssh_target,
@@ -152,4 +256,10 @@ def load_settings(
         github_repo=github_repo,
         test_lock_path=test_lock_path,
         release_log_path=release_log_path,
+        test_queue_path=test_queue_path,
+        test_python_image=test_python_image,
+        test_python_image_tag_file=test_python_image_tag_file,
+        test_app_image=test_app_image,
+        test_data_path=test_data_path,
+        test_extra_files=test_extra_files,
     )

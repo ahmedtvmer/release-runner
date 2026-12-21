@@ -4,15 +4,14 @@ from __future__ import annotations
 
 import json
 import re
-import shlex
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from release_runner.config import Settings
+from release_runner.config import DEFAULT_TEST_QUEUE_PATH, Settings
 from release_runner.release_log import ReleaseEntry, ReleaseLogError, read_last_entry
-from release_runner.runner import Runner, run_mayos_script, run_ssh
+from release_runner.runner import Runner, quote_remote_path, run_mayos_script, run_ssh
 
 HTTP_TIMEOUT_SECONDS = 4.0
 SCRIPT_TIMEOUT_SECONDS = 8.0
@@ -95,6 +94,39 @@ class DiskStatus:
 
 
 @dataclass(frozen=True)
+class QueueStatus:
+    """Read-only summary of the remote test queue."""
+
+    state: str  # "running", "waiting", "empty", "not_installed", or "unknown"
+    running_id: str | None = None
+    running_label: str | None = None
+    running_owner: str | None = None
+    running_commit: str | None = None
+    running_done: int | None = None
+    running_total: int | None = None
+    waiting_count: int = 0
+    worker_alive: bool | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        running: dict[str, Any] | None = None
+        if self.running_id is not None or self.running_label is not None:
+            running = {
+                "id": self.running_id,
+                "label": self.running_label,
+                "owner": self.running_owner,
+                "commit": self.running_commit,
+                "done": self.running_done,
+                "total": self.running_total,
+            }
+        return {
+            "state": self.state,
+            "running": running,
+            "waiting": self.waiting_count,
+            "worker_alive": self.worker_alive,
+        }
+
+
+@dataclass(frozen=True)
 class StatusReport:
     """Full read-only status snapshot."""
 
@@ -104,12 +136,14 @@ class StatusReport:
     disk: DiskStatus
     last_release: ReleaseEntry | None
     last_release_error: str | None = None
+    test_queue: QueueStatus = QueueStatus(state="unknown")
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "production": self.production.to_dict(),
             "staging": self.staging.to_dict(),
             "test_lock": self.test_lock.to_dict(),
+            "test_queue": self.test_queue.to_dict(),
             "disk": self.disk.to_dict(),
             "last_release": self.last_release.to_dict() if self.last_release else None,
             "last_release_error": self.last_release_error,
@@ -128,6 +162,7 @@ class StatusReport:
             f"  match:         {_format_match(self.staging.match)}",
             f"  switches off:  {_format_switches_off(self.staging)}",
             f"Server test lock: {_format_lock(self.test_lock)}",
+            f"Test queue:       {_format_queue(self.test_queue)}",
             f"Server disk free: {_format_disk(self.disk)}",
             f"Last release:     {_format_last_release(self.last_release, self.last_release_error)}",
         ]
@@ -154,6 +189,23 @@ def _format_lock(lock: TestLockStatus) -> str:
             return f"held (by {lock.held_by} {lock.commit})"
         return f"held (by {lock.held_by})"
     return lock.state
+
+
+def _format_queue(queue: QueueStatus) -> str:
+    if queue.state == "not_installed":
+        return "not installed"
+    if queue.state == "empty":
+        return "empty"
+    if queue.state == "waiting":
+        return f"{queue.waiting_count} waiting"
+    if queue.state == "running":
+        done = queue.running_done or 0
+        progress = f"{done}/{queue.running_total}" if queue.running_total is not None else str(done)
+        label = queue.running_label or queue.running_id or "run"
+        owner = f" by {queue.running_owner}" if queue.running_owner else ""
+        commit = f"{queue.running_commit}, " if queue.running_commit else ""
+        return f"running {label}{owner} ({commit}{progress}), {queue.waiting_count} waiting"
+    return "unknown"
 
 
 def _format_disk(disk: DiskStatus) -> str:
@@ -239,17 +291,13 @@ def _fetch_staging_status(runner: Runner, settings: Settings) -> tuple[str, str 
     return parse_staging_status(result.stdout)
 
 
-def _quote_remote_path(remote_path: str) -> str:
-    if remote_path == "~":
-        return '"$HOME"'
-    if remote_path.startswith("~/"):
-        return '"$HOME"/' + shlex.quote(remote_path[2:])
-    return shlex.quote(remote_path)
-
-
-def build_server_probe_command(test_lock_path: str) -> str:
-    """Build a single read-only remote command for lock, active sum label, and disk space."""
-    lock_expr = _quote_remote_path(test_lock_path)
+def build_server_probe_command(
+    test_lock_path: str,
+    test_queue_path: str = DEFAULT_TEST_QUEUE_PATH,
+) -> str:
+    """Build a single read-only remote command for lock, sum label, disk space, and queue."""
+    lock_expr = quote_remote_path(test_lock_path)
+    queue_expr = quote_remote_path(test_queue_path)
     return (
         f"LOCK={lock_expr}; "
         'if [ ! -e "$LOCK" ]; then echo "LOCK:free"; '
@@ -265,7 +313,18 @@ def build_server_probe_command(test_lock_path: str) -> str:
         "    break; "
         "  fi; "
         "done; "
-        'echo "DF_BEGIN"; df -Ph / 2>/dev/null; echo "DF_END"'
+        'echo "DF_BEGIN"; df -Ph / 2>/dev/null; echo "DF_END"; '
+        f"QDIR={queue_expr}; "
+        'if [ -f "$QDIR/server_queue.py" ]; then '
+        '  if command -v timeout >/dev/null 2>&1; then '
+        '    QOUT=$(timeout 3 python3 "$QDIR/server_queue.py" --root "$QDIR" list --json '
+        "2>/dev/null | tr -d '\\r\\n'); "
+        "  else "
+        '    QOUT=$(python3 "$QDIR/server_queue.py" --root "$QDIR" list --json '
+        "2>/dev/null | tr -d '\\r\\n'); "
+        "  fi; "
+        '  if [ -n "$QOUT" ]; then echo "QUEUE:$QOUT"; else echo "QUEUE_ERROR"; fi; '
+        'else echo "QUEUE_NOT_INSTALLED"; fi'
     )
 
 
@@ -287,13 +346,60 @@ def _extract_run_info(sum_file: str | None, sum_lines: list[str]) -> tuple[str |
     return (run_name, short_commit)
 
 
-def parse_server_probe_output(output: str) -> tuple[TestLockStatus, DiskStatus]:
-    """Parse stdout from the read-only SSH server probe."""
+def _parse_queue_json(raw_json: str) -> QueueStatus:
+    try:
+        payload = json.loads(raw_json)
+    except json.JSONDecodeError:
+        return QueueStatus(state="unknown")
+    if not isinstance(payload, dict):
+        return QueueStatus(state="unknown")
+    runs = payload.get("runs")
+    if not isinstance(runs, list):
+        return QueueStatus(state="unknown")
+
+    worker_alive = payload.get("worker_alive")
+    alive_flag = worker_alive if isinstance(worker_alive, bool) else None
+
+    running_run: dict[str, Any] | None = None
+    waiting_count = 0
+    for item in runs:
+        if not isinstance(item, dict):
+            continue
+        status = item.get("status")
+        if status == "running" and running_run is None:
+            running_run = item
+        elif status == "waiting":
+            waiting_count += 1
+
+    if running_run is not None:
+        raw_commit = running_run.get("commit")
+        short_commit = raw_commit[:8] if isinstance(raw_commit, str) and raw_commit else None
+        raw_done = running_run.get("done")
+        raw_total = running_run.get("total")
+        return QueueStatus(
+            state="running",
+            running_id=str(running_run["id"]) if running_run.get("id") else None,
+            running_label=str(running_run["label"]) if running_run.get("label") else None,
+            running_owner=str(running_run["owner"]) if running_run.get("owner") else None,
+            running_commit=short_commit,
+            running_done=raw_done if isinstance(raw_done, int) else 0,
+            running_total=raw_total if isinstance(raw_total, int) else None,
+            waiting_count=waiting_count,
+            worker_alive=alive_flag,
+        )
+    if waiting_count > 0:
+        return QueueStatus(state="waiting", waiting_count=waiting_count, worker_alive=alive_flag)
+    return QueueStatus(state="empty", waiting_count=0, worker_alive=alive_flag)
+
+
+def parse_server_probe_with_queue(output: str) -> tuple[TestLockStatus, DiskStatus, QueueStatus]:
+    """Parse stdout from the read-only SSH server probe, including the test queue."""
     lock_state = "unknown"
     sum_file: str | None = None
     sum_lines: list[str] = []
     df_lines: list[str] = []
     in_df = False
+    queue_status = QueueStatus(state="unknown")
 
     for raw_line in output.splitlines():
         line = raw_line.strip()
@@ -315,12 +421,32 @@ def parse_server_probe_output(output: str) -> tuple[TestLockStatus, DiskStatus]:
             sum_file = line.removeprefix("SUM_FILE:").strip() or None
         elif line.startswith("SUM_LINE:"):
             sum_lines.append(raw_line.split("SUM_LINE:", 1)[1])
+        elif line == "QUEUE_NOT_INSTALLED":
+            queue_status = QueueStatus(state="not_installed")
+        elif line == "QUEUE_ERROR":
+            queue_status = QueueStatus(state="unknown")
+        elif line.startswith("QUEUE:"):
+            queue_status = _parse_queue_json(raw_line.split("QUEUE:", 1)[1].strip())
 
-    held_by, commit = (
-        _extract_run_info(sum_file, sum_lines) if lock_state == "held" else (None, None)
-    )
+    if lock_state == "held":
+        if queue_status.state == "running" and (
+            queue_status.running_label or queue_status.running_id
+        ):
+            held_by = queue_status.running_label or queue_status.running_id
+            commit = queue_status.running_commit
+        else:
+            held_by, commit = _extract_run_info(sum_file, sum_lines)
+    else:
+        held_by, commit = (None, None)
+
     disk = _parse_df_lines(df_lines)
-    return TestLockStatus(state=lock_state, held_by=held_by, commit=commit), disk
+    return TestLockStatus(state=lock_state, held_by=held_by, commit=commit), disk, queue_status
+
+
+def parse_server_probe_output(output: str) -> tuple[TestLockStatus, DiskStatus]:
+    """Parse stdout from the read-only SSH server probe (lock and disk only)."""
+    lock, disk, _queue = parse_server_probe_with_queue(output)
+    return lock, disk
 
 
 def _parse_df_lines(df_lines: list[str]) -> DiskStatus:
@@ -333,8 +459,10 @@ def _parse_df_lines(df_lines: list[str]) -> DiskStatus:
     return DiskStatus(available=None, used_percent=None, total=None)
 
 
-def _fetch_server_probe(runner: Runner, settings: Settings) -> tuple[TestLockStatus, DiskStatus]:
-    remote_cmd = build_server_probe_command(settings.test_lock_path)
+def _fetch_server_probe(
+    runner: Runner, settings: Settings
+) -> tuple[TestLockStatus, DiskStatus, QueueStatus]:
+    remote_cmd = build_server_probe_command(settings.test_lock_path, settings.test_queue_path)
     result = run_ssh(
         runner,
         settings.ssh_target,
@@ -343,8 +471,12 @@ def _fetch_server_probe(runner: Runner, settings: Settings) -> tuple[TestLockSta
         connect_timeout=SSH_CONNECT_TIMEOUT_SECONDS,
     )
     if not result.ok:
-        return TestLockStatus(state="unknown"), DiskStatus(available=None, used_percent=None)
-    return parse_server_probe_output(result.stdout)
+        return (
+            TestLockStatus(state="unknown"),
+            DiskStatus(available=None, used_percent=None),
+            QueueStatus(state="unknown"),
+        )
+    return parse_server_probe_with_queue(result.stdout)
 
 
 def plan_status_steps(settings: Settings) -> list[str]:
@@ -358,7 +490,8 @@ def plan_status_steps(settings: Settings) -> list[str]:
         f"Run bash {script} staging status (staging state and switch-off time)",
         (
             f"SSH {settings.ssh_target}: check test lock ({settings.test_lock_path}), "
-            "newest active ~/sum-*.txt label, and free disk space"
+            f"test queue ({settings.test_queue_path}), newest active ~/sum-*.txt label, "
+            "and free disk space"
         ),
         f"Read last entry from {settings.release_log_path}",
     ]
@@ -381,7 +514,7 @@ def collect_status(settings: Settings, runner: Runner) -> StatusReport:
         stg_server = stg_server_fut.result()
         stg_web = stg_web_fut.result()
         staging_state, staging_switches_off = stg_status_fut.result()
-        test_lock, disk = ssh_fut.result()
+        test_lock, disk, test_queue = ssh_fut.result()
 
     last_release: ReleaseEntry | None = None
     last_release_error: str | None = None
@@ -407,4 +540,5 @@ def collect_status(settings: Settings, runner: Runner) -> StatusReport:
         disk=disk,
         last_release=last_release,
         last_release_error=last_release_error,
+        test_queue=test_queue,
     )

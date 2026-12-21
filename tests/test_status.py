@@ -16,6 +16,7 @@ from release_runner.status import (
     collect_status,
     commits_match,
     parse_server_probe_output,
+    parse_server_probe_with_queue,
     parse_staging_status,
 )
 from tests.fakes import FakeRunner
@@ -328,3 +329,124 @@ def test_cli_missing_config_returns_exit_code_2(
     assert rc == 2
     err = capsys.readouterr().err
     assert "Settings file not found" in err
+
+
+def test_status_queue_running_overrides_lock_label_and_shows_waiting(tmp_path: Path) -> None:
+    queue_json = json.dumps(
+        {
+            "runs": [
+                {
+                    "id": "20261221-120000-auth-fix-1a2b",
+                    "label": "auth-fix",
+                    "owner": "alice",
+                    "commit": "deadbeef" * 5,
+                    "status": "running",
+                    "done": 12,
+                    "total": 40,
+                },
+                {
+                    "id": "20261221-120100-full-suite-3c4d",
+                    "label": "full-suite",
+                    "owner": "bob",
+                    "commit": "11112222" * 5,
+                    "status": "waiting",
+                    "done": 0,
+                    "total": None,
+                },
+            ],
+            "worker_alive": True,
+            "free_bytes": 40 * 1024**3,
+        }
+    )
+    probe_out = "\n".join(
+        [
+            "LOCK:held",
+            "SUM_FILE:/home/deploy/sum-old-hand.txt",
+            f"SUM_LINE:QUEUED 20:04 {'a' * 40}",
+            "DF_BEGIN",
+            "Filesystem Size Used Avail Capacity Mounted on",
+            "/dev/vda1 100G 60G 40G 60% /",
+            "DF_END",
+            f"QUEUE:{queue_json}",
+        ]
+    )
+    lock, disk, queue = parse_server_probe_with_queue(probe_out)
+    assert lock.state == "held"
+    assert lock.held_by == "auth-fix"
+    assert lock.commit == "deadbeef"
+    assert disk.available == "40G"
+    assert queue.state == "running"
+    assert queue.waiting_count == 1
+
+    settings = _make_settings(tmp_path)
+    fake = FakeRunner(
+        command_handler=lambda argv, _cwd, _t: (
+            CommandResult(argv=argv, returncode=0, stdout=SAMPLE_STAGING_OFF)
+            if argv[0] == "bash"
+            else CommandResult(argv=argv, returncode=0, stdout=probe_out)
+        )
+    )
+    report = collect_status(settings, fake)
+    plain = report.format_plain()
+    assert "Server test lock: held (by auth-fix deadbeef)" in plain
+    assert "Test queue:       running auth-fix by alice (deadbeef, 12/40), 1 waiting" in plain
+    data = report.to_dict()
+    assert data["test_queue"]["state"] == "running"
+    assert data["test_queue"]["waiting"] == 1
+    assert data["test_queue"]["running"]["label"] == "auth-fix"
+
+
+@pytest.mark.parametrize(
+    ("queue_line", "expected_state", "expected_plain"),
+    [
+        (
+            'QUEUE:{"runs":[{"id":"20261221-120000-q-1a2b","status":"waiting"}],'
+            '"worker_alive":true,"free_bytes":1000}',
+            "waiting",
+            "Test queue:       1 waiting",
+        ),
+        (
+            'QUEUE:{"runs":[],"worker_alive":false,"free_bytes":1000}',
+            "empty",
+            "Test queue:       empty",
+        ),
+        ("QUEUE:{not-json", "unknown", "Test queue:       unknown"),
+        ("QUEUE_ERROR", "unknown", "Test queue:       unknown"),
+        ("QUEUE_NOT_INSTALLED", "not_installed", "Test queue:       not installed"),
+    ],
+)
+def test_status_queue_states_preserve_hand_run_lock_and_disk(
+    tmp_path: Path,
+    queue_line: str,
+    expected_state: str,
+    expected_plain: str,
+) -> None:
+    probe_out = "\n".join(
+        [
+            "LOCK:held",
+            "SUM_FILE:/home/deploy/sum-b1220.txt",
+            f"SUM_LINE:QUEUED 20:04 {'b' * 40}",
+            "DF_BEGIN",
+            "Filesystem Size Used Avail Capacity Mounted on",
+            "/dev/vda1 100G 40G 60G 40% /",
+            "DF_END",
+            queue_line,
+        ]
+    )
+    settings = _make_settings(tmp_path)
+    fake = FakeRunner(
+        command_handler=lambda argv, _cwd, _t: (
+            CommandResult(argv=argv, returncode=0, stdout=SAMPLE_STAGING_OFF)
+            if argv[0] == "bash"
+            else CommandResult(argv=argv, returncode=0, stdout=probe_out)
+        )
+    )
+    report = collect_status(settings, fake)
+    assert report.test_queue.state == expected_state
+    assert report.test_lock.state == "held"
+    assert report.test_lock.held_by == "b1220"
+    assert report.test_lock.commit == "bbbbbbbb"
+    assert report.disk.available == "60G"
+    plain = report.format_plain()
+    assert expected_plain in plain
+    assert "Server test lock: held (by b1220 bbbbbbbb)" in plain

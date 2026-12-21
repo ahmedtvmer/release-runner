@@ -6,6 +6,7 @@ environment values. Tests replace the runner with a fake implementing ``Runner``
 
 from __future__ import annotations
 
+import shlex
 import subprocess
 import urllib.error
 import urllib.request
@@ -81,6 +82,7 @@ class SubprocessRunner:
             completed = subprocess.run(
                 list(cmd),
                 cwd=cwd,
+                stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
                 timeout=timeout,
@@ -163,6 +165,24 @@ def run_git(
     return runner.run(["git", *args], cwd=cwd, timeout=timeout)
 
 
+def quote_remote_path(remote_path: str) -> str:
+    """Shell-quote a remote path, allowing a leading '~' to expand to $HOME."""
+    if remote_path == "~":
+        return '"$HOME"'
+    if remote_path.startswith("~/"):
+        return '"$HOME"/' + shlex.quote(remote_path[2:])
+    return shlex.quote(remote_path)
+
+
+def format_scp_remote_path(remote_path: str) -> str:
+    """Format a remote path for scp (strip leading '~/' for SFTP mode)."""
+    if remote_path == "~":
+        return "."
+    if remote_path.startswith("~/"):
+        return remote_path[2:]
+    return remote_path
+
+
 def run_ssh(
     runner: Runner,
     target: str,
@@ -180,6 +200,29 @@ def run_ssh(
         f"ConnectTimeout={connect_timeout}",
         target,
         remote_command,
+    ]
+    return runner.run(argv, timeout=timeout)
+
+
+def run_scp(
+    runner: Runner,
+    local_path: Path,
+    target: str,
+    remote_path: str,
+    *,
+    timeout: float = 60.0,
+    connect_timeout: int = 5,
+) -> CommandResult:
+    """Copy a local file to the remote server over non-interactive scp."""
+    scp_remote = format_scp_remote_path(remote_path)
+    argv = [
+        "scp",
+        "-o",
+        "BatchMode=yes",
+        "-o",
+        f"ConnectTimeout={connect_timeout}",
+        str(local_path),
+        f"{target}:{scp_remote}",
     ]
     return runner.run(argv, timeout=timeout)
 
