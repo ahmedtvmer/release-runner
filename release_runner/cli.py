@@ -5,13 +5,29 @@ from __future__ import annotations
 import argparse
 import json
 import sys
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 
 from release_runner import __version__
-from release_runner.config import ConfigError, load_settings
+from release_runner.config import ConfigError, Settings, load_settings
 from release_runner.runner import Runner, SubprocessRunner
 from release_runner.status import collect_status, plan_status_steps
+from release_runner.test_queue import (
+    Clock,
+    TestQueueError,
+    list_runs,
+    plan_test_list_steps,
+    plan_test_resume_steps,
+    plan_test_run_steps,
+    plan_test_show_steps,
+    plan_test_stop_steps,
+    plan_test_watch_steps,
+    resume_queue,
+    run_test_command,
+    show_run,
+    stop_run,
+    watch_run,
+)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -55,22 +71,116 @@ def build_parser() -> argparse.ArgumentParser:
         help="Print output as JSON.",
     )
 
+    test_parser = subparsers.add_parser(
+        "test",
+        parents=[shared],
+        help="Run and monitor remote Docker test runs on the server.",
+    )
+    test_sub = test_parser.add_subparsers(dest="test_command", required=True)
+
+    run_parser = test_sub.add_parser(
+        "run",
+        parents=[shared],
+        help="Upload a commit and enqueue a remote test run.",
+    )
+    run_parser.add_argument("commit", help="Git commit hash (7 to 40 hex characters).")
+    run_parser.add_argument(
+        "files",
+        nargs="*",
+        help="Test file paths (tests/... for Python, mobile/test/... for app).",
+    )
+    run_parser.add_argument("--label", required=True, help="Short run label.")
+    run_parser.add_argument(
+        "--owner",
+        default=None,
+        help="Owner name (defaults to RELEASE_RUNNER_OWNER).",
+    )
+    run_parser.add_argument(
+        "--full",
+        choices=("python", "app"),
+        default=None,
+        help="Run the full Python or app test suite.",
+    )
+    run_parser.add_argument(
+        "--wait",
+        action="store_true",
+        help="Watch the run until it finishes.",
+    )
+
+    list_parser = test_sub.add_parser(
+        "list",
+        parents=[shared],
+        help="List remote test runs.",
+    )
+    list_parser.add_argument(
+        "--json",
+        action="store_true",
+        dest="as_json",
+        help="Print output as JSON.",
+    )
+
+    show_parser = test_sub.add_parser(
+        "show",
+        parents=[shared],
+        help="Show details and failures for one remote test run.",
+    )
+    show_parser.add_argument("id", help="Run id.")
+    show_parser.add_argument(
+        "--json",
+        action="store_true",
+        dest="as_json",
+        help="Print output as JSON.",
+    )
+
+    watch_parser = test_sub.add_parser(
+        "watch",
+        parents=[shared],
+        help="Watch a remote test run until it finishes.",
+    )
+    watch_parser.add_argument("id", help="Run id.")
+
+    stop_parser = test_sub.add_parser(
+        "stop",
+        parents=[shared],
+        help="Stop a waiting or running remote test run.",
+    )
+    stop_parser.add_argument("id", help="Run id.")
+    stop_parser.add_argument(
+        "--owner",
+        default=None,
+        help="Owner name (defaults to RELEASE_RUNNER_OWNER).",
+    )
+
+    test_sub.add_parser(
+        "resume",
+        parents=[shared],
+        help="Start the remote queue worker if unfinished runs exist.",
+    )
+
     return parser
 
 
-def _handle_status(args: argparse.Namespace, runner: Runner) -> int:
-    settings = load_settings(path=getattr(args, "config", None))
+def _print_dry_run(command_label: str, steps: list[str], *, as_json: bool = False) -> int:
+    if as_json:
+        print(json.dumps({"dry_run": True, "command": command_label, "steps": steps}, indent=2))
+    else:
+        print(f"Dry run: release-runner {command_label} would run:")
+        for index, step in enumerate(steps, start=1):
+            print(f"  {index}. {step}")
+    return 0
+
+
+def _handle_status(
+    args: argparse.Namespace,
+    runner: Runner,
+    env: Mapping[str, str] | None,
+) -> int:
+    settings = load_settings(path=getattr(args, "config", None), env=env)
     dry_run = bool(getattr(args, "dry_run", False))
 
     if dry_run:
         steps = plan_status_steps(settings)
-        if args.as_json:
-            print(json.dumps({"dry_run": True, "command": "status", "steps": steps}, indent=2))
-        else:
-            print("Dry run: release-runner status would run:")
-            for index, step in enumerate(steps, start=1):
-                print(f"  {index}. {step}")
-        return 0
+        return _print_dry_run("status", steps, as_json=bool(args.as_json))
 
     report = collect_status(settings, runner)
     if args.as_json:
@@ -80,7 +190,86 @@ def _handle_status(args: argparse.Namespace, runner: Runner) -> int:
     return 0
 
 
-def main(argv: Sequence[str] | None = None, *, runner: Runner | None = None) -> int:
+def _handle_test(
+    args: argparse.Namespace,
+    runner: Runner,
+    settings: Settings,
+    env: Mapping[str, str] | None,
+    clock: Clock | None,
+) -> int:
+    dry_run = bool(getattr(args, "dry_run", False))
+    subcmd = args.test_command
+
+    if subcmd == "run":
+        if dry_run:
+            steps = plan_test_run_steps(
+                settings,
+                commit=args.commit,
+                files=args.files,
+                label=args.label,
+                owner=args.owner,
+                full=args.full,
+                wait=bool(args.wait),
+                env=env,
+            )
+            return _print_dry_run("test run", steps)
+        return run_test_command(
+            settings,
+            runner,
+            commit=args.commit,
+            files=args.files,
+            label=args.label,
+            owner=args.owner,
+            full=args.full,
+            wait=bool(args.wait),
+            env=env,
+            clock=clock,
+        )
+
+    if subcmd == "list":
+        if dry_run:
+            return _print_dry_run(
+                "test list", plan_test_list_steps(settings), as_json=bool(args.as_json)
+            )
+        return list_runs(settings, runner, as_json=bool(args.as_json))
+
+    if subcmd == "show":
+        if dry_run:
+            return _print_dry_run(
+                "test show",
+                plan_test_show_steps(settings, args.id),
+                as_json=bool(args.as_json),
+            )
+        return show_run(settings, runner, args.id, as_json=bool(args.as_json))
+
+    if subcmd == "watch":
+        if dry_run:
+            return _print_dry_run("test watch", plan_test_watch_steps(settings, args.id))
+        return watch_run(settings, runner, args.id, clock=clock)
+
+    if subcmd == "stop":
+        if dry_run:
+            return _print_dry_run(
+                "test stop",
+                plan_test_stop_steps(settings, args.id, owner=args.owner, env=env),
+            )
+        return stop_run(settings, runner, args.id, owner=args.owner, env=env)
+
+    if subcmd == "resume":
+        if dry_run:
+            return _print_dry_run("test resume", plan_test_resume_steps(settings))
+        return resume_queue(settings, runner)
+
+    raise TestQueueError(f"Unknown test subcommand: {subcmd}")
+
+
+def main(
+    argv: Sequence[str] | None = None,
+    *,
+    runner: Runner | None = None,
+    env: Mapping[str, str] | None = None,
+    clock: Clock | None = None,
+) -> int:
     """Run the CLI and return a process exit code."""
     parser = build_parser()
     args = parser.parse_args(list(argv) if argv is not None else None)
@@ -88,9 +277,12 @@ def main(argv: Sequence[str] | None = None, *, runner: Runner | None = None) -> 
 
     try:
         if args.command == "status":
-            return _handle_status(args, active_runner)
+            return _handle_status(args, active_runner, env)
+        if args.command == "test":
+            settings = load_settings(path=getattr(args, "config", None), env=env)
+            return _handle_test(args, active_runner, settings, env, clock)
         parser.error(f"Unknown command: {args.command}")
-    except ConfigError as exc:
+    except (ConfigError, TestQueueError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 2
 

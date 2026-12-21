@@ -13,3 +13,11 @@ test_lock_path = "/tmp/mayos-test.lock"
 
 # Optional. Defaults to ~/.local/state/release-runner/releases.jsonl
 release_log_path = "~/.local/state/release-runner/releases.jsonl"
+
+# Optional remote test queue settings
+test_queue_path = "~/.release-runner"
+test_python_image = "mayos-api"
+test_python_image_tag_file = "/etc/mayos/image.env"
+test_app_image = "mayos-app:latest"
+test_data_path = "/home/user/mayos-test-data"
+test_extra_files = []
