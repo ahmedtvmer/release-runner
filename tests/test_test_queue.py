@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import shlex
 import subprocess
+import sys
 import tarfile
 from pathlib import Path
 from typing import Any
@@ -21,6 +22,7 @@ from release_runner.runner import (
 )
 from release_runner.test_queue import (
     OWNER_ENV_VAR,
+    SCP_UPLOAD_TIMEOUT_SECONDS,
     TestQueueError,
     prepare_run,
     run_test_command,
@@ -864,3 +866,207 @@ def test_all_test_subcommands_support_dry_run_before_and_after(
 
     assert fake.commands == []
     assert fake.http_calls == []
+
+
+# ---------------------------------------------------------------------------
+# Correction round 2 regression tests
+# ---------------------------------------------------------------------------
+
+
+def test_subprocess_runner_does_not_inherit_stdin() -> None:
+    parent_script = (
+        "import json, sys; "
+        "from release_runner.runner import SubprocessRunner; "
+        "child = SubprocessRunner().run("
+        "[sys.executable, '-c', 'import sys; print(sys.stdin.read(), end=\"\")']); "
+        "rest = sys.stdin.read(); "
+        "print(json.dumps({'child': child.stdout, 'rest': rest}))"
+    )
+    completed = subprocess.run(
+        [sys.executable, "-c", parent_script],
+        input="REMAINING_SCRIPT_LINE\n",
+        capture_output=True,
+        text=True,
+        check=True,
+        shell=False,
+    )
+    data = json.loads(completed.stdout)
+    assert data["child"] == ""
+    assert data["rest"] == "REMAINING_SCRIPT_LINE\n"
+
+
+@pytest.mark.parametrize(
+    ("enq_rc", "enq_timeout"),
+    [
+        (255, False),
+        (124, True),
+    ],
+)
+def test_enqueue_transport_failure_keeps_files_and_warns_user(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    enq_rc: int,
+    enq_timeout: bool,
+) -> None:
+    settings = _make_settings(tmp_path)
+    cfg = _write_config_file(tmp_path / "config.toml", settings)
+
+    def handler(argv: tuple[str, ...], _cwd: Path | None, _t: float) -> CommandResult:
+        if argv[:2] == ("git", "rev-parse"):
+            return CommandResult(argv=argv, returncode=0, stdout=f"{SHA_A}\n")
+        if argv[:2] == ("git", "cat-file"):
+            return CommandResult(argv=argv, returncode=0)
+        if argv[0] == "git" and "archive" in argv:
+            for item in argv:
+                if item.startswith("--output="):
+                    with tarfile.open(Path(item.removeprefix("--output=")), "w"):
+                        pass
+            return CommandResult(argv=argv, returncode=0)
+        if argv[0] == "ssh" and "PRESENT" in argv[-1]:
+            return CommandResult(argv=argv, returncode=0, stdout="PRESENT\n")
+        if argv[0] == "scp":
+            return CommandResult(argv=argv, returncode=0)
+        if argv[0] == "ssh" and "enqueue --request" in argv[-1]:
+            return CommandResult(
+                argv=argv,
+                returncode=enq_rc,
+                stderr="Connection closed",
+                timed_out=enq_timeout,
+            )
+        return CommandResult(argv=argv, returncode=1, stderr=f"unexpected {argv}")
+
+    fake = FakeRunner(command_handler=handler)
+    rc = main(
+        [
+            "--config",
+            str(cfg),
+            "test",
+            "run",
+            "a1b2c3d",
+            "tests/test_auth.py",
+            "--label",
+            "drop-enq",
+            "--owner",
+            "alice",
+        ],
+        runner=fake,
+    )
+    assert rc == 2
+    err = capsys.readouterr().err
+    assert (
+        "Lost connection while queueing. The run may have started: "
+        "check 'release-runner test list' before trying again."
+    ) in err
+    assert not any("rm -f" in cmd.argv[-1] for cmd in fake.commands)
+
+
+def test_server_error_prefix_not_duplicated_except_stop_passthrough(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    settings = _make_settings(tmp_path)
+    cfg = _write_config_file(tmp_path / "config.toml", settings)
+
+    # show: server returns "Error: Run not found..." -> no "Error: Error:".
+    show_runner = FakeRunner(
+        command_handler=lambda argv, _cwd, _t: CommandResult(
+            argv=argv, returncode=2, stderr=f"Error: Run not found: {RUN_ID}.\n"
+        )
+    )
+    assert main(["--config", str(cfg), "test", "show", RUN_ID], runner=show_runner) == 2
+    show_err = capsys.readouterr().err
+    assert show_err.strip() == f"Error: Run not found: {RUN_ID}."
+    assert "Error: Error:" not in show_err
+
+    # watch: server returns "Error: Run not found..." -> no "Error: Error:".
+    assert watch_run(settings, show_runner, RUN_ID, clock=FakeClock()) == 2
+    watch_err = capsys.readouterr().err
+    assert watch_err.strip() == f"Error: Run not found: {RUN_ID}."
+    assert "Error: Error:" not in watch_err
+
+    # stop: passes server stderr through unchanged.
+    stop_runner = FakeRunner(
+        command_handler=lambda argv, _cwd, _t: CommandResult(
+            argv=argv,
+            returncode=2,
+            stderr="Error: Only the run owner (alice) can stop this run.\n",
+        )
+    )
+    assert (
+        main(
+            ["--config", str(cfg), "test", "stop", RUN_ID, "--owner", "bob"],
+            runner=stop_runner,
+        )
+        == 2
+    )
+    stop_err = capsys.readouterr().err
+    assert stop_err.strip() == "Error: Only the run owner (alice) can stop this run."
+
+
+def test_upload_timeout_progress_message_and_ctrl_c_before_queue(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    assert SCP_UPLOAD_TIMEOUT_SECONDS == 600.0
+    settings = _make_settings(tmp_path)
+
+    def ok_handler(argv: tuple[str, ...], _cwd: Path | None, _t: float) -> CommandResult:
+        if argv[:2] == ("git", "rev-parse"):
+            return CommandResult(argv=argv, returncode=0, stdout=f"{SHA_A}\n")
+        if argv[:2] == ("git", "cat-file"):
+            return CommandResult(argv=argv, returncode=0)
+        if argv[0] == "git" and "archive" in argv:
+            for item in argv:
+                if item.startswith("--output="):
+                    with tarfile.open(Path(item.removeprefix("--output=")), "w"):
+                        pass
+            return CommandResult(argv=argv, returncode=0)
+        if argv[0] == "ssh" and "PRESENT" in argv[-1]:
+            return CommandResult(argv=argv, returncode=0, stdout="PRESENT\n")
+        if argv[0] == "scp":
+            return CommandResult(argv=argv, returncode=0)
+        if argv[0] == "ssh" and "enqueue --request" in argv[-1]:
+            return CommandResult(
+                argv=argv,
+                returncode=0,
+                stdout=json.dumps({"id": RUN_ID, "status": "waiting", "waiting_for": None}),
+            )
+        return CommandResult(argv=argv, returncode=1)
+
+    fake_ok = FakeRunner(command_handler=ok_handler)
+    rc = run_test_command(
+        settings,
+        fake_ok,
+        commit="a1b2c3d",
+        files=["tests/test_auth.py"],
+        label="size-msg",
+        owner="alice",
+        full=None,
+        wait=False,
+    )
+    assert rc == 0
+    scp_cmds = [cmd for cmd in fake_ok.commands if cmd.argv[0] == "scp"]
+    assert len(scp_cmds) == 1
+    assert scp_cmds[0].timeout == 600.0
+    out = capsys.readouterr().out
+    assert "Uploading " in out
+    assert " MB..." in out
+
+    # Ctrl+C during upload prints "Cancelled. Nothing was queued." and returns 130.
+    def interrupt_handler(argv: tuple[str, ...], _cwd: Path | None, _t: float) -> CommandResult:
+        if argv[0] == "scp":
+            raise KeyboardInterrupt
+        return ok_handler(argv, _cwd, _t)
+
+    rc_cancel = run_test_command(
+        settings,
+        FakeRunner(command_handler=interrupt_handler),
+        commit="a1b2c3d",
+        files=["tests/test_auth.py"],
+        label="cancel-me",
+        owner="alice",
+        full=None,
+        wait=False,
+    )
+    assert rc_cancel == 130
+    assert "Cancelled. Nothing was queued." in capsys.readouterr().out

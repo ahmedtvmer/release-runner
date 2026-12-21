@@ -82,6 +82,7 @@ class SubprocessRunner:
             completed = subprocess.run(
                 list(cmd),
                 cwd=cwd,
+                stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
                 timeout=timeout,

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import io
 import json
 import os
 import subprocess
@@ -2162,3 +2163,115 @@ def test_pruning_keeps_uncleaned_old_runs_and_deletes_old_corrupt_dirs(tmp_path:
     assert not store.run_dir(cleaned_view["id"]).exists()
     assert not old_corrupt.exists()
     assert new_corrupt.exists()
+
+
+# ---------------------------------------------------------------------------
+# Correction round 2 regression tests
+# ---------------------------------------------------------------------------
+
+
+def test_unpack_skips_outside_symlinks_and_keeps_safe_entries(tmp_path: Path) -> None:
+    root = tmp_path / "queue"
+    store = sq.QueueStore(root)
+    store.incoming_dir.mkdir(parents=True, exist_ok=True)
+    clock = FakeClock()
+
+    archive_path = store.incoming_dir / "links.tar.gz"
+    with tarfile.open(archive_path, "w:gz") as tf:
+        file_bytes = b"def test_ok():\n    assert True\n"
+        file_info = tarfile.TarInfo("tests/test_sample.py")
+        file_info.size = len(file_bytes)
+        tf.addfile(file_info, io.BytesIO(file_bytes))
+
+        rel_link = tarfile.TarInfo("tests/link_sample.py")
+        rel_link.type = tarfile.SYMTYPE
+        rel_link.linkname = "test_sample.py"
+        tf.addfile(rel_link)
+
+        abs_link = tarfile.TarInfo(".claude/skills/codex-delegate/codex-delegate")
+        abs_link.type = tarfile.SYMTYPE
+        abs_link.linkname = "/home/user/skills/codex-delegate"
+        tf.addfile(abs_link)
+
+        esc_link = tarfile.TarInfo("sub/escape_link")
+        esc_link.type = tarfile.SYMTYPE
+        esc_link.linkname = "../../outside"
+        tf.addfile(esc_link)
+
+    view = store.enqueue(
+        _base_request(tmp_path, label="symlinks", archive="links.tar.gz"),
+        clock.now(),
+    )
+    inspected: dict[str, bool] = {}
+
+    def run_factory(
+        args: tuple[str, ...],
+        _out: Path,
+        _fds: tuple[int, ...],
+    ) -> FakeContainerHandle:
+        src_dir = _extract_mount_host(args, "/src")
+        inspected["file_present"] = (src_dir / "tests" / "test_sample.py").is_file()
+        inspected["rel_link_present"] = (src_dir / "tests" / "link_sample.py").is_symlink()
+        inspected["abs_link_absent"] = not (
+            src_dir / ".claude" / "skills" / "codex-delegate" / "codex-delegate"
+        ).is_symlink()
+        inspected["esc_link_absent"] = not (src_dir / "sub" / "escape_link").is_symlink()
+        report_dir = _extract_mount_host(args, "/rr-report")
+        _write_jsonl(
+            report_dir / "events.jsonl",
+            [
+                {"event": "session_start"},
+                {"event": "collection_finish", "total": 1},
+                {
+                    "event": "test_done",
+                    "nodeid": "tests/test_sample.py::test_ok",
+                    "outcome": "passed",
+                    "message": "",
+                },
+                {"event": "session_finish", "exitstatus": 0},
+            ],
+        )
+        return FakeContainerHandle(on_poll=lambda _n: 0)
+
+    docker = FakeDockerClient(run_factory=run_factory)
+    sq.QueueWorker(store, docker, clock=clock, disk_free_fn=lambda _p: OK_DISK).run_forever()
+
+    assert inspected == {
+        "file_present": True,
+        "rel_link_present": True,
+        "abs_link_absent": True,
+        "esc_link_absent": True,
+    }
+    assert store.show_view(view["id"])["result"] == "passed"
+    summary = (store.run_dir(view["id"]) / "summary.txt").read_text(encoding="utf-8")
+    assert (
+        "NOTE: Left out 2 link(s) that point outside the code: "
+        ".claude/skills/codex-delegate/codex-delegate, sub/escape_link"
+    ) in summary
+
+
+def test_unpack_rejects_parent_traversal_entry(tmp_path: Path) -> None:
+    root = tmp_path / "queue"
+    store = sq.QueueStore(root)
+    store.incoming_dir.mkdir(parents=True, exist_ok=True)
+    clock = FakeClock()
+
+    archive_path = store.incoming_dir / "evil.tar.gz"
+    with tarfile.open(archive_path, "w:gz") as tf:
+        payload = b"should not escape\n"
+        info = tarfile.TarInfo("../evil")
+        info.size = len(payload)
+        tf.addfile(info, io.BytesIO(payload))
+
+    view = store.enqueue(
+        _base_request(tmp_path, label="traversal", archive="evil.tar.gz"),
+        clock.now(),
+    )
+    docker = FakeDockerClient()
+    sq.QueueWorker(store, docker, clock=clock, disk_free_fn=lambda _p: OK_DISK).run_forever()
+
+    final = store.show_view(view["id"])
+    assert final["status"] == "finished"
+    assert final["result"] == "never_started"
+    assert docker.started_runs == []
+    assert not (store.run_dir(view["id"]) / "evil").exists()

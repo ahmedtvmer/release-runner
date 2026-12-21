@@ -44,7 +44,7 @@ WATCH_PROGRESS_INTERVAL_SECONDS = 60.0
 WATCH_RESUME_EVERY_N_POLLS = 10
 WATCH_DISCONNECT_TIMEOUT_SECONDS = 1800.0  # 30 minutes
 SSH_QUEUE_TIMEOUT_SECONDS = 20.0
-SCP_UPLOAD_TIMEOUT_SECONDS = 180.0
+SCP_UPLOAD_TIMEOUT_SECONDS = 600.0
 GIT_TIMEOUT_SECONDS = 60.0
 
 RESULT_EXIT_CODES: dict[str, int] = {
@@ -363,7 +363,9 @@ def _install_worker(runner: Runner, settings: Settings) -> None:
         timeout=SSH_QUEUE_TIMEOUT_SECONDS,
     )
     if not check_res.ok:
-        detail = check_res.stderr.strip() or f"SSH exited with code {check_res.returncode}"
+        detail = _strip_error_prefix(check_res.stderr) or (
+            f"SSH exited with code {check_res.returncode}"
+        )
         raise TestQueueError(f"Could not check remote test queue worker: {detail}")
 
     if "PRESENT" in check_res.stdout.splitlines():
@@ -395,12 +397,21 @@ def _install_worker(runner: Runner, settings: Settings) -> None:
         timeout=SSH_QUEUE_TIMEOUT_SECONDS,
     )
     if not act_res.ok:
-        detail = act_res.stderr.strip() or f"SSH exited with code {act_res.returncode}"
+        detail = _strip_error_prefix(act_res.stderr) or (
+            f"SSH exited with code {act_res.returncode}"
+        )
         raise TestQueueError(f"Could not install server_queue.py on server: {detail}")
 
 
 def _is_ssh_transport_failure(res: CommandResult) -> bool:
     return res.timed_out or res.returncode == 255
+
+
+def _strip_error_prefix(text: str) -> str:
+    cleaned = text.strip()
+    while cleaned.startswith("Error: "):
+        cleaned = cleaned.removeprefix("Error: ").strip()
+    return cleaned
 
 
 def _queue_ssh_command(settings: Settings, subcommand_args: Sequence[str]) -> str:
@@ -437,68 +448,85 @@ def run_test_command(
         full=full,
         env=env,
     )
-    sha = _resolve_commit(runner, settings.mayos_path, prepared.commit_input)
-    if prepared.git_paths:
-        _check_files_in_commit(runner, settings.mayos_path, sha, prepared.git_paths)
 
-    archive_name = f"{prepared.label}-{secrets.token_hex(4)}.tar.gz"
-    part_name = f"{archive_name}.part"
+    try:
+        sha = _resolve_commit(runner, settings.mayos_path, prepared.commit_input)
+        if prepared.git_paths:
+            _check_files_in_commit(runner, settings.mayos_path, sha, prepared.git_paths)
 
-    with tempfile.TemporaryDirectory(prefix="release-runner-") as tmp_dir_str:
-        gz_path = _build_archive(
-            runner,
-            settings,
-            sha=sha,
-            kind=prepared.kind,
-            tmp_dir=Path(tmp_dir_str),
-        )
-        _install_worker(runner, settings)
+        archive_name = f"{prepared.label}-{secrets.token_hex(4)}.tar.gz"
+        part_name = f"{archive_name}.part"
 
-        remote_part = f"{settings.test_queue_path.rstrip('/')}/incoming/{part_name}"
-        scp_res = run_scp(
-            runner,
-            gz_path,
-            settings.ssh_target,
-            remote_part,
-            timeout=SCP_UPLOAD_TIMEOUT_SECONDS,
-        )
-        if not scp_res.ok:
-            detail = scp_res.stderr.strip() or f"scp exited with code {scp_res.returncode}"
-            raise TestQueueError(f"Could not upload test archive: {detail}")
+        with tempfile.TemporaryDirectory(prefix="release-runner-") as tmp_dir_str:
+            gz_path = _build_archive(
+                runner,
+                settings,
+                sha=sha,
+                kind=prepared.kind,
+                tmp_dir=Path(tmp_dir_str),
+            )
+            _install_worker(runner, settings)
 
-    request_payload = {
-        "label": prepared.label,
-        "owner": prepared.owner,
-        "commit": sha,
-        "kind": prepared.kind,
-        "full": prepared.full,
-        "tests": list(prepared.remote_tests),
-        "archive": archive_name,
-        "lock_path": settings.test_lock_path,
-        "image": prepared.image,
-        "image_tag_file": prepared.image_tag_file,
-    }
-    qdir = quote_remote_path(settings.test_queue_path)
-    req_json_arg = shlex.quote(json.dumps(request_payload, separators=(",", ":")))
-    enqueue_cmd = (
-        f"QDIR={qdir}; "
-        f'mv -f "$QDIR/incoming/{part_name}" "$QDIR/incoming/{archive_name}" && '
-        f'python3 "$QDIR/server_queue.py" --root "$QDIR" enqueue --request {req_json_arg}'
-    )
-    enq_res = run_ssh(
-        runner,
-        settings.ssh_target,
-        enqueue_cmd,
-        timeout=SSH_QUEUE_TIMEOUT_SECONDS,
-    )
-    if not enq_res.ok:
-        cleanup_cmd = (
+            size_mb = gz_path.stat().st_size / (1024 * 1024)
+            print(f"Uploading {size_mb:.1f} MB...", flush=True)
+
+            remote_part = f"{settings.test_queue_path.rstrip('/')}/incoming/{part_name}"
+            scp_res = run_scp(
+                runner,
+                gz_path,
+                settings.ssh_target,
+                remote_part,
+                timeout=SCP_UPLOAD_TIMEOUT_SECONDS,
+            )
+            if not scp_res.ok:
+                detail = _strip_error_prefix(scp_res.stderr) or (
+                    f"scp exited with code {scp_res.returncode}"
+                )
+                raise TestQueueError(f"Could not upload test archive: {detail}")
+
+        request_payload = {
+            "label": prepared.label,
+            "owner": prepared.owner,
+            "commit": sha,
+            "kind": prepared.kind,
+            "full": prepared.full,
+            "tests": list(prepared.remote_tests),
+            "archive": archive_name,
+            "lock_path": settings.test_lock_path,
+            "image": prepared.image,
+            "image_tag_file": prepared.image_tag_file,
+        }
+        qdir = quote_remote_path(settings.test_queue_path)
+        req_json_arg = shlex.quote(json.dumps(request_payload, separators=(",", ":")))
+        enqueue_cmd = (
             f"QDIR={qdir}; "
-            f'rm -f "$QDIR/incoming/{part_name}" "$QDIR/incoming/{archive_name}"'
+            f'mv -f "$QDIR/incoming/{part_name}" "$QDIR/incoming/{archive_name}" && '
+            f'python3 "$QDIR/server_queue.py" --root "$QDIR" enqueue --request {req_json_arg}'
         )
-        run_ssh(runner, settings.ssh_target, cleanup_cmd, timeout=SSH_QUEUE_TIMEOUT_SECONDS)
-        detail = enq_res.stderr.strip() or f"enqueue exited with code {enq_res.returncode}"
-        raise TestQueueError(f"Could not enqueue test run: {detail}")
+        enq_res = run_ssh(
+            runner,
+            settings.ssh_target,
+            enqueue_cmd,
+            timeout=SSH_QUEUE_TIMEOUT_SECONDS,
+        )
+        if not enq_res.ok:
+            if _is_ssh_transport_failure(enq_res):
+                raise TestQueueError(
+                    "Lost connection while queueing. The run may have started: "
+                    "check 'release-runner test list' before trying again."
+                )
+            cleanup_cmd = (
+                f"QDIR={qdir}; "
+                f'rm -f "$QDIR/incoming/{part_name}" "$QDIR/incoming/{archive_name}"'
+            )
+            run_ssh(runner, settings.ssh_target, cleanup_cmd, timeout=SSH_QUEUE_TIMEOUT_SECONDS)
+            detail = _strip_error_prefix(enq_res.stderr) or (
+                f"enqueue exited with code {enq_res.returncode}"
+            )
+            raise TestQueueError(f"Could not enqueue test run: {detail}")
+    except KeyboardInterrupt:
+        print("\nCancelled. Nothing was queued.", flush=True)
+        return 130
 
     try:
         view = json.loads(enq_res.stdout)
@@ -531,7 +559,7 @@ def list_runs(settings: Settings, runner: Runner, *, as_json: bool) -> int:
     )
     res = run_ssh(runner, settings.ssh_target, cmd, timeout=SSH_QUEUE_TIMEOUT_SECONDS)
     if not res.ok:
-        detail = res.stderr.strip() or f"SSH exited with code {res.returncode}"
+        detail = _strip_error_prefix(res.stderr) or f"SSH exited with code {res.returncode}"
         raise TestQueueError(f"Could not list remote test queue: {detail}")
 
     if res.stdout.strip() == "NO_QUEUE":
@@ -621,7 +649,7 @@ def show_run(settings: Settings, runner: Runner, run_id: str, *, as_json: bool) 
     cmd = _queue_ssh_command(settings, ["show", validated_id, "--json"])
     res = run_ssh(runner, settings.ssh_target, cmd, timeout=SSH_QUEUE_TIMEOUT_SECONDS)
     if not res.ok:
-        detail = res.stderr.strip() or f"Server exited with code {res.returncode}"
+        detail = _strip_error_prefix(res.stderr) or f"Server exited with code {res.returncode}"
         raise TestQueueError(detail)
     try:
         view = json.loads(res.stdout)
@@ -715,7 +743,9 @@ def watch_run(
                         return 5
                     active_clock.sleep(WATCH_POLL_SECONDS)
                     continue
-                detail = res.stderr.strip() or f"Server exited with code {res.returncode}."
+                detail = _strip_error_prefix(res.stderr) or (
+                    f"Server exited with code {res.returncode}."
+                )
                 print(f"Error: {detail}", file=sys.stderr)
                 return 2
 
@@ -830,7 +860,7 @@ def resume_queue(settings: Settings, runner: Runner) -> int:
     cmd = _queue_ssh_command(settings, ["resume"])
     res = run_ssh(runner, settings.ssh_target, cmd, timeout=SSH_QUEUE_TIMEOUT_SECONDS)
     if not res.ok:
-        detail = res.stderr.strip() or f"SSH exited with code {res.returncode}"
+        detail = _strip_error_prefix(res.stderr) or f"SSH exited with code {res.returncode}"
         raise TestQueueError(f"Could not resume remote test queue: {detail}")
     if res.stdout.strip():
         print(res.stdout.strip())

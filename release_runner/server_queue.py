@@ -1463,7 +1463,14 @@ class QueueWorker:
                 os.chmod(tmp_dir, 0o1777)
 
             archive_path = rdir / "source.tar.gz"
-            self._unpack_archive(archive_path, src_dir)
+            skipped_links = self._unpack_archive(archive_path, src_dir)
+            if skipped_links:
+                shown = ", ".join(skipped_links[:5])
+                _safe_append_summary(
+                    rdir,
+                    f"NOTE: Left out {len(skipped_links)} link(s) that point outside the code: "
+                    f"{shown}",
+                )
             with contextlib.suppress(OSError):
                 archive_path.unlink()
 
@@ -1534,14 +1541,24 @@ class QueueWorker:
             except Exception as exc:
                 _log_worker_error(f"Could not record final state for {run_id}: {exc}")
 
-    def _unpack_archive(self, archive_path: Path, src_dir: Path) -> None:
+    def _unpack_archive(self, archive_path: Path, src_dir: Path) -> list[str]:
         if not archive_path.is_file():
             raise QueueError("Source archive is missing.")
+        skipped_links: list[str] = []
+
+        def safe_filter(member: tarfile.TarInfo, dest_path: str) -> tarfile.TarInfo | None:
+            try:
+                return tarfile.data_filter(member, dest_path)
+            except (tarfile.AbsoluteLinkError, tarfile.LinkOutsideDestinationError):
+                skipped_links.append(member.name)
+                return None
+
         try:
             with tarfile.open(archive_path, "r:*") as tf:
-                tf.extractall(path=src_dir, filter="data")
+                tf.extractall(path=src_dir, filter=safe_filter)
         except (tarfile.TarError, OSError) as exc:
             raise QueueError(f"Could not unpack source archive: {exc}") from exc
+        return skipped_links
 
     def _save_progress(self, run_id: str, state: dict[str, Any], progress: RunProgress) -> None:
         state["done"] = progress.done
