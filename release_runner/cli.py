@@ -11,6 +11,15 @@ from pathlib import Path
 from release_runner import __version__
 from release_runner.config import ConfigError, Settings, load_settings
 from release_runner.runner import Runner, SubprocessRunner
+from release_runner.stage import (
+    StageError,
+    drop_from_queue,
+    plan_stage_commit_steps,
+    plan_stage_drop_steps,
+    plan_stage_reviewed_steps,
+    record_review,
+    stage_commit,
+)
 from release_runner.status import collect_status, plan_status_steps
 from release_runner.test_queue import (
     Clock,
@@ -157,6 +166,45 @@ def build_parser() -> argparse.ArgumentParser:
         help="Start the remote queue worker if unfinished runs exist.",
     )
 
+    stage_parser = subparsers.add_parser(
+        "stage",
+        parents=[shared],
+        help="Deploy a green commit to MAYOS staging, or record a staging review.",
+    )
+    stage_parser.add_argument(
+        "commit",
+        nargs="?",
+        default=None,
+        help="Git commit hash (7 to 40 hex characters) to deploy to staging.",
+    )
+    stage_parser.add_argument(
+        "--label",
+        default=None,
+        help="Short label for the staging run and checklist (defaults to first 8 chars of commit).",
+    )
+    stage_parser.add_argument(
+        "--tickets",
+        default=None,
+        help="Comma-separated ticket numbers for the staging checklist (e.g. 12,34).",
+    )
+    stage_parser.add_argument(
+        "--reviewed",
+        choices=("ok", "problem"),
+        default=None,
+        help="Record the owner's review result for the current staging version.",
+    )
+    stage_parser.add_argument(
+        "--note",
+        default=None,
+        help="Optional review note (only valid with --reviewed).",
+    )
+    stage_parser.add_argument(
+        "--drop",
+        default=None,
+        metavar="COMMIT",
+        help="Remove a queued commit from the staging queue (7+ hex prefix).",
+    )
+
     return parser
 
 
@@ -263,6 +311,54 @@ def _handle_test(
     raise TestQueueError(f"Unknown test subcommand: {subcmd}")
 
 
+def _handle_stage(
+    args: argparse.Namespace,
+    runner: Runner,
+    settings: Settings,
+    clock: Clock | None,
+) -> int:
+    modes = sum(1 for item in (args.commit, args.reviewed, args.drop) if item is not None)
+    if modes != 1:
+        raise StageError(
+            "Provide exactly one of <commit>, --reviewed ok|problem, or --drop <commit>."
+        )
+    if args.note is not None and args.reviewed is None:
+        raise StageError("--note is only valid with --reviewed.")
+    if (args.label is not None or args.tickets is not None) and args.commit is None:
+        raise StageError("--label and --tickets are only valid when staging a <commit>.")
+
+    dry_run = bool(getattr(args, "dry_run", False))
+
+    if args.reviewed is not None:
+        if dry_run:
+            steps = plan_stage_reviewed_steps(settings, answer=args.reviewed, note=args.note)
+            return _print_dry_run("stage --reviewed", steps)
+        return record_review(settings, answer=args.reviewed, note=args.note)
+
+    if args.drop is not None:
+        if dry_run:
+            steps = plan_stage_drop_steps(settings, commit_prefix=args.drop)
+            return _print_dry_run("stage --drop", steps)
+        return drop_from_queue(settings, commit_prefix=args.drop)
+
+    if dry_run:
+        steps = plan_stage_commit_steps(
+            settings,
+            commit=args.commit,
+            label=args.label,
+            tickets=args.tickets,
+        )
+        return _print_dry_run("stage", steps)
+    return stage_commit(
+        settings,
+        runner,
+        commit=args.commit,
+        label=args.label,
+        tickets=args.tickets,
+        clock=clock,
+    )
+
+
 def main(
     argv: Sequence[str] | None = None,
     *,
@@ -281,8 +377,11 @@ def main(
         if args.command == "test":
             settings = load_settings(path=getattr(args, "config", None), env=env)
             return _handle_test(args, active_runner, settings, env, clock)
+        if args.command == "stage":
+            settings = load_settings(path=getattr(args, "config", None), env=env)
+            return _handle_stage(args, active_runner, settings, clock)
         parser.error(f"Unknown command: {args.command}")
-    except (ConfigError, TestQueueError) as exc:
+    except (ConfigError, TestQueueError, StageError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 2
 

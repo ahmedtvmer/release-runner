@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import os
+import re
 import tomllib
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -14,10 +15,25 @@ CONFIG_ENV_VAR = "RELEASE_RUNNER_CONFIG"
 
 DEFAULT_TEST_QUEUE_PATH = "~/.release-runner"
 DEFAULT_TEST_PYTHON_IMAGE = "mayos-api"
+DEFAULT_STAGE_WEB_SHELL = ("bash",)
+DEFAULT_GH_COMMAND = "gh"
+DEFAULT_STAGE_WEB_BRANCH = "staging"
+DEFAULT_CHECK_IMAGE = "Production Image Smoke Test"
+DEFAULT_CHECK_APP = "Mobile Tests"
+DEFAULT_CHECK_LINT = "Lint"
+DEFAULT_CHECK_FULL_PYTHON = "Unit, Concurrency & Telemetry Tests"
+
+STAGE_WEB_BRANCH_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,40}$")
+FORBIDDEN_STAGE_WEB_BRANCHES = frozenset({"main", "production"})
 
 
 class ConfigError(ValueError):
     """Raised when settings cannot be loaded or fail validation."""
+
+
+def default_stage_state_dir() -> Path:
+    """Return the default local directory for staging state, log, and lock files."""
+    return Path.home() / ".local" / "state" / "release-runner"
 
 
 @dataclass(frozen=True)
@@ -39,6 +55,17 @@ class Settings:
     test_app_image: str | None = None
     test_data_path: Path | None = None
     test_extra_files: tuple[str, ...] = ()
+    stage_server_path: Path | None = None
+    stage_web_path: Path | None = None
+    stage_web_shell: tuple[str, ...] = DEFAULT_STAGE_WEB_SHELL
+    gh_command: str = DEFAULT_GH_COMMAND
+    checklist_dir: Path | None = None
+    stage_state_dir: Path = field(default_factory=default_stage_state_dir)
+    stage_web_branch: str = DEFAULT_STAGE_WEB_BRANCH
+    check_image: str = DEFAULT_CHECK_IMAGE
+    check_app: str = DEFAULT_CHECK_APP
+    check_lint: str = DEFAULT_CHECK_LINT
+    check_full_python: str = DEFAULT_CHECK_FULL_PYTHON
 
 
 def default_config_path() -> Path:
@@ -120,6 +147,37 @@ def _validate_docker_image(value: str, key: str, source: Path) -> str:
     _validate_no_whitespace(value, key, source)
     if value.startswith("-") or ".." in value:
         raise ConfigError(f"Invalid setting '{key}' in {source}: not a valid Docker image name")
+    return value
+
+
+def _validate_stage_web_shell(raw: object, source: Path) -> tuple[str, ...]:
+    if not isinstance(raw, list) or not raw:
+        raise ConfigError(
+            f"Invalid setting 'stage_web_shell' in {source}: "
+            "must be a non-empty list of non-empty strings"
+        )
+    cleaned: list[str] = []
+    for item in raw:
+        if not isinstance(item, str) or not item.strip():
+            raise ConfigError(
+                f"Invalid setting 'stage_web_shell' in {source}: "
+                "entries must be non-empty strings"
+            )
+        cleaned.append(item.strip())
+    return tuple(cleaned)
+
+
+def _validate_stage_web_branch(value: str, source: Path) -> str:
+    if value in FORBIDDEN_STAGE_WEB_BRANCHES:
+        raise ConfigError(
+            f"Invalid setting 'stage_web_branch' in {source}: "
+            f"{value!r} is not allowed because staging must never publish production web"
+        )
+    if not STAGE_WEB_BRANCH_RE.fullmatch(value):
+        raise ConfigError(
+            f"Invalid setting 'stage_web_branch' in {source}: "
+            "must match ^[a-z0-9][a-z0-9-]{0,40}$"
+        )
     return value
 
 
@@ -246,6 +304,61 @@ def load_settings(
                 "when 'test_extra_files' is set"
             )
 
+    stage_server_path: Path | None = None
+    if "stage_server_path" in data:
+        stage_server_path = Path(
+            _require_string(data, "stage_server_path", config_path)
+        ).expanduser()
+
+    stage_web_path: Path | None = None
+    if "stage_web_path" in data:
+        stage_web_path = Path(_require_string(data, "stage_web_path", config_path)).expanduser()
+
+    stage_web_shell = DEFAULT_STAGE_WEB_SHELL
+    if "stage_web_shell" in data:
+        stage_web_shell = _validate_stage_web_shell(data["stage_web_shell"], config_path)
+
+    gh_command = DEFAULT_GH_COMMAND
+    if "gh_command" in data:
+        gh_command = _require_string(data, "gh_command", config_path)
+
+    checklist_dir: Path | None = None
+    if "checklist_dir" in data:
+        checklist_dir = Path(_require_string(data, "checklist_dir", config_path)).expanduser()
+
+    if "stage_state_dir" in data:
+        stage_state_dir = Path(_require_string(data, "stage_state_dir", config_path)).expanduser()
+    else:
+        stage_state_dir = default_stage_state_dir()
+
+    stage_web_branch = DEFAULT_STAGE_WEB_BRANCH
+    if "stage_web_branch" in data:
+        stage_web_branch = _validate_stage_web_branch(
+            _require_string(data, "stage_web_branch", config_path),
+            config_path,
+        )
+
+    check_image = (
+        _require_string(data, "check_image", config_path)
+        if "check_image" in data
+        else DEFAULT_CHECK_IMAGE
+    )
+    check_app = (
+        _require_string(data, "check_app", config_path)
+        if "check_app" in data
+        else DEFAULT_CHECK_APP
+    )
+    check_lint = (
+        _require_string(data, "check_lint", config_path)
+        if "check_lint" in data
+        else DEFAULT_CHECK_LINT
+    )
+    check_full_python = (
+        _require_string(data, "check_full_python", config_path)
+        if "check_full_python" in data
+        else DEFAULT_CHECK_FULL_PYTHON
+    )
+
     return Settings(
         mayos_path=Path(mayos_path_str).expanduser(),
         ssh_target=ssh_target,
@@ -262,4 +375,15 @@ def load_settings(
         test_app_image=test_app_image,
         test_data_path=test_data_path,
         test_extra_files=test_extra_files,
+        stage_server_path=stage_server_path,
+        stage_web_path=stage_web_path,
+        stage_web_shell=stage_web_shell,
+        gh_command=gh_command,
+        checklist_dir=checklist_dir,
+        stage_state_dir=stage_state_dir,
+        stage_web_branch=stage_web_branch,
+        check_image=check_image,
+        check_app=check_app,
+        check_lint=check_lint,
+        check_full_python=check_full_python,
     )

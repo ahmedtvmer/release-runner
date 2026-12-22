@@ -26,6 +26,15 @@ def test_subprocess_runner_captures_output() -> None:
     assert result.timed_out is False
 
 
+def test_subprocess_runner_replaces_invalid_utf8_bytes() -> None:
+    runner = SubprocessRunner()
+    code = "import sys; sys.stdout.buffer.write(b'ok\\xff\\xfe\\n')"
+    result = runner.run([sys.executable, "-c", code], timeout=5.0)
+    assert result.ok
+    assert result.stdout.startswith("ok")
+    assert "\ufffd" in result.stdout
+
+
 def test_subprocess_runner_enforces_timeout() -> None:
     runner = SubprocessRunner()
     result = runner.run([sys.executable, "-c", "import time; time.sleep(5)"], timeout=0.1)

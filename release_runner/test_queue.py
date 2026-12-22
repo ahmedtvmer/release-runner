@@ -19,6 +19,12 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol
 
+from release_runner.commits import (
+    COMMIT_INPUT_RE,
+    GIT_TIMEOUT_SECONDS,
+    CommitError,
+    resolve_commit,
+)
 from release_runner.config import Settings
 from release_runner.runner import (
     CommandResult,
@@ -31,8 +37,6 @@ from release_runner.runner import (
 
 OWNER_ENV_VAR = "RELEASE_RUNNER_OWNER"
 
-COMMIT_INPUT_RE = re.compile(r"^[0-9a-fA-F]{7,40}$")
-SHA40_RE = re.compile(r"^[0-9a-f]{40}$")
 LABEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,39}$")
 OWNER_RE = LABEL_RE
 RUN_ID_RE = re.compile(r"^\d{8}-\d{6}-[A-Za-z0-9][A-Za-z0-9._-]{0,39}-[0-9a-f]{4}$")
@@ -45,7 +49,6 @@ WATCH_RESUME_EVERY_N_POLLS = 10
 WATCH_DISCONNECT_TIMEOUT_SECONDS = 1800.0  # 30 minutes
 SSH_QUEUE_TIMEOUT_SECONDS = 20.0
 SCP_UPLOAD_TIMEOUT_SECONDS = 600.0
-GIT_TIMEOUT_SECONDS = 60.0
 
 RESULT_EXIT_CODES: dict[str, int] = {
     "passed": 0,
@@ -251,25 +254,10 @@ def _check_extra_files_exist(settings: Settings) -> None:
 
 
 def _resolve_commit(runner: Runner, mayos_path: Path, commit_input: str) -> str:
-    spec = f"{commit_input}^{{commit}}"
-    res = run_git(
-        runner,
-        ["rev-parse", "--verify", "--quiet", spec],
-        cwd=mayos_path,
-        timeout=GIT_TIMEOUT_SECONDS,
-    )
-    if not res.ok:
-        run_git(runner, ["fetch", "--quiet", "origin"], cwd=mayos_path, timeout=GIT_TIMEOUT_SECONDS)
-        res = run_git(
-            runner,
-            ["rev-parse", "--verify", "--quiet", spec],
-            cwd=mayos_path,
-            timeout=GIT_TIMEOUT_SECONDS,
-        )
-    sha = res.stdout.strip().lower()
-    if not res.ok or not SHA40_RE.fullmatch(sha):
-        raise TestQueueError(f"Commit {commit_input} was not found. Push it first.")
-    return sha
+    try:
+        return resolve_commit(runner, mayos_path, commit_input, timeout=GIT_TIMEOUT_SECONDS)
+    except CommitError as exc:
+        raise TestQueueError(str(exc)) from exc
 
 
 def _check_files_in_commit(
@@ -549,8 +537,12 @@ def run_test_command(
     return 0
 
 
-def list_runs(settings: Settings, runner: Runner, *, as_json: bool) -> int:
-    """List remote test runs."""
+def fetch_queue_list(settings: Settings, runner: Runner) -> dict[str, Any] | None:
+    """Fetch and parse ``server_queue.py list --json`` from the server.
+
+    Returns ``None`` when the test queue is not installed on the server yet.
+    Raises ``TestQueueError`` when SSH fails or the JSON payload is invalid.
+    """
     qdir = quote_remote_path(settings.test_queue_path)
     cmd = (
         f"QDIR={qdir}; "
@@ -563,6 +555,21 @@ def list_runs(settings: Settings, runner: Runner, *, as_json: bool) -> int:
         raise TestQueueError(f"Could not list remote test queue: {detail}")
 
     if res.stdout.strip() == "NO_QUEUE":
+        return None
+
+    try:
+        payload = json.loads(res.stdout)
+    except json.JSONDecodeError as exc:
+        raise TestQueueError(f"Invalid JSON from server list: {exc}") from exc
+    if not isinstance(payload, dict):
+        raise TestQueueError("Unexpected JSON format from server list.")
+    return payload
+
+
+def list_runs(settings: Settings, runner: Runner, *, as_json: bool) -> int:
+    """List remote test runs."""
+    payload = fetch_queue_list(settings, runner)
+    if payload is None:
         if as_json:
             print(
                 json.dumps(
@@ -573,13 +580,6 @@ def list_runs(settings: Settings, runner: Runner, *, as_json: bool) -> int:
         else:
             print("No test queue on the server yet.")
         return 0
-
-    try:
-        payload = json.loads(res.stdout)
-    except json.JSONDecodeError as exc:
-        raise TestQueueError(f"Invalid JSON from server list: {exc}") from exc
-    if not isinstance(payload, dict):
-        raise TestQueueError("Unexpected JSON format from server list.")
 
     if as_json:
         print(json.dumps(payload, indent=2))

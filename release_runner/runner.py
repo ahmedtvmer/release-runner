@@ -85,6 +85,8 @@ class SubprocessRunner:
                 stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=timeout,
                 shell=False,
             )
@@ -149,9 +151,10 @@ def run_gh(
     *,
     cwd: Path | None = None,
     timeout: float = 15.0,
+    gh_command: str = "gh",
 ) -> CommandResult:
     """Run a GitHub CLI command."""
-    return runner.run(["gh", *args], cwd=cwd, timeout=timeout)
+    return runner.run([gh_command, *args], cwd=cwd, timeout=timeout)
 
 
 def run_git(

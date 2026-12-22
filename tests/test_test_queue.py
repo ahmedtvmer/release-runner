@@ -312,7 +312,10 @@ def test_commit_unknown_then_found_after_fetch_and_not_found(tmp_path: Path) -> 
         wait=False,
     )
     assert rc == 0
-    assert any(cmd.argv[:2] == ("git", "fetch") for cmd in fake.commands)
+    assert any(
+        cmd.argv == ("git", "fetch", "--quiet", "origin", "+refs/heads/*:refs/remotes/origin/*")
+        for cmd in fake.commands
+    )
     assert rev_parse_calls[0] == 2
 
     # Not found even after fetch -> clear error.

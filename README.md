@@ -90,6 +90,58 @@ release-runner test stop 20261221-120000-auth-fix-1a2b --owner alice
 release-runner test resume
 ```
 
+### `release-runner stage`
+
+Deploys one green commit to MAYOS staging (both server and web), guards a staged version while it waits for the owner's check, and writes an HTML test checklist. MAYOS's own `deploy/deploy_server.sh` and `scripts/deploy_web.sh` still work by hand whenever you want to run them directly.
+
+Before deploying, `stage <commit>` checks all four green-gate rules (and lists every rule that fails):
+
+1. **Image test**: GitHub check `check_image` is green on the commit.
+2. **Lint**: GitHub check `check_lint` is green on the commit.
+3. **App tests**: GitHub check `check_app` is green on the commit, or (when missing on the commit) green on a recent ancestor with identical `mobile/` and `.github/workflows/mobile.yml`, or (when missing/pending) covered by a passed full `app` run for this commit in the server test queue. A red check on the commit always refuses.
+4. **Tests for the changed code**: GitHub check `check_full_python` is green on the commit, or (when missing/pending) all changed files since production are docs/mobile/markdown only, or passed `python` server queue runs for this commit cover every changed `tests/**/test_*.py` file as a whole file (a `full` run covers everything; a `::` entry does not cover its file). A red check on the commit always refuses.
+
+Usage:
+
+```bash
+# Deploy a green commit to staging (server + web) and generate a checklist
+release-runner stage a1b2c3d --label auth-fix --tickets 12,34
+
+# Preview all steps without running commands or writing files
+release-runner stage a1b2c3d --dry-run
+
+# Record the owner's review so staging becomes free again
+release-runner stage --reviewed ok
+release-runner stage --reviewed problem --note "Login button misaligned"
+
+# Remove a queued commit (7+ character prefix)
+release-runner stage --drop a1b2c3d
+```
+
+Exit codes for `release-runner stage`:
+
+- `0`: done (staged, reviewed, dropped, or dry-run printed).
+- `1`: the server or web deploy (or its live verification check) failed.
+- `2`: refused (gate failed, lock held, dirty checkout, missing/invalid settings, bad input).
+- `3`: queued, not staged (staging is waiting for check on another commit, or an earlier queued commit goes first).
+
+Optional settings in `config.toml` for `stage` (missing required ones are named when you run `stage <commit>`):
+
+- `stage_server_path`: dedicated clean MAYOS checkout used only to deploy the staging server.
+- `stage_web_path`: dedicated clean MAYOS checkout used only to build and deploy the staging web app (may equal `stage_server_path`).
+- `stage_web_shell`: program and arguments used to run `scripts/deploy_web.sh` (default: `["bash"]`; useful on Windows with WSL).
+- `gh_command`: GitHub CLI executable path (default: `"gh"`; may contain spaces).
+- `checklist_dir`: local folder where `staging-<label>-<YYYY-MM-DD>.html` files are written.
+- `stage_state_dir`: local folder for `staging.json`, `staging-log.jsonl`, and `staging.lock` (default: `"~/.local/state/release-runner"`).
+- `stage_web_branch`: branch passed as `PAGES_BRANCH` to `scripts/deploy_web.sh` (default: `"staging"`; `main` and `production` are forbidden).
+- `check_image`, `check_app`, `check_lint`, `check_full_python`: GitHub check names (defaults: `"Production Image Smoke Test"`, `"Mobile Tests"`, `"Lint"`, `"Unit, Concurrency & Telemetry Tests"`).
+
+Setting up the two stage checkouts:
+
+- Make separate clones of MAYOS for `stage_server_path` and `stage_web_path` (never point them at your daily working checkout).
+- Keep both checkouts clean; `stage` refuses if either checkout has uncommitted changes, detaches them to the target commit during deploy, and puts them back afterwards.
+- Place any local env file or licensed build inputs that `deploy/deploy_server.sh` or `scripts/deploy_web.sh` need inside those dedicated checkouts (ignored by git so `git status --porcelain` stays clean).
+
 ## Development
 
 ```bash
