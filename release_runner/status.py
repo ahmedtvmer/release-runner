@@ -12,6 +12,7 @@ from typing import Any
 from release_runner.config import DEFAULT_TEST_QUEUE_PATH, Settings
 from release_runner.release_log import ReleaseEntry, ReleaseLogError, read_last_entry
 from release_runner.runner import Runner, quote_remote_path, run_mayos_script, run_ssh
+from release_runner.stage_state import StageStateError, load_stage_state, state_file_path
 
 HTTP_TIMEOUT_SECONDS = 4.0
 SCRIPT_TIMEOUT_SECONDS = 8.0
@@ -127,6 +128,26 @@ class QueueStatus:
 
 
 @dataclass(frozen=True)
+class StageReviewStatus:
+    """Local staging review state and queue summary from ``staging.json``."""
+
+    state: str  # "waiting_for_check", "free", "none", or "unknown"
+    commit: str | None = None
+    since: str | None = None
+    queue_count: int = 0
+    queued_commits: tuple[str, ...] = ()
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "state": self.state,
+            "commit": self.commit,
+            "since": self.since,
+            "queue_count": self.queue_count,
+            "queued_commits": list(self.queued_commits),
+        }
+
+
+@dataclass(frozen=True)
 class StatusReport:
     """Full read-only status snapshot."""
 
@@ -137,11 +158,13 @@ class StatusReport:
     last_release: ReleaseEntry | None
     last_release_error: str | None = None
     test_queue: QueueStatus = QueueStatus(state="unknown")
+    stage_review: StageReviewStatus = StageReviewStatus(state="none")
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "production": self.production.to_dict(),
             "staging": self.staging.to_dict(),
+            "stage_review": self.stage_review.to_dict(),
             "test_lock": self.test_lock.to_dict(),
             "test_queue": self.test_queue.to_dict(),
             "disk": self.disk.to_dict(),
@@ -161,6 +184,8 @@ class StatusReport:
             f"  web commit:    {self.staging.web_commit or 'unknown'}",
             f"  match:         {_format_match(self.staging.match)}",
             f"  switches off:  {_format_switches_off(self.staging)}",
+            f"  review:        {_format_stage_review(self.stage_review)}",
+            f"  stage queue:   {_format_stage_queue(self.stage_review)}",
             f"Server test lock: {_format_lock(self.test_lock)}",
             f"Test queue:       {_format_queue(self.test_queue)}",
             f"Server disk free: {_format_disk(self.disk)}",
@@ -181,6 +206,22 @@ def _format_switches_off(staging: StagingStatus) -> str:
     if staging.state == "off":
         return "none"
     return "unknown"
+
+
+def _format_stage_review(review: StageReviewStatus) -> str:
+    if review.state == "waiting_for_check":
+        since = review.since or "unknown"
+        commit = review.commit or "unknown"
+        return f"waiting for check since {since}, {commit}"
+    return review.state
+
+
+def _format_stage_queue(review: StageReviewStatus) -> str:
+    if review.state == "unknown":
+        return "unknown"
+    if review.queue_count == 0:
+        return "0"
+    return f"{review.queue_count} ({', '.join(review.queued_commits)})"
 
 
 def _format_lock(lock: TestLockStatus) -> str:
@@ -244,7 +285,8 @@ def commits_match(server_commit: str | None, web_commit: str | None) -> bool | N
     return False
 
 
-def _fetch_commit(runner: Runner, url: str) -> str | None:
+def fetch_commit(runner: Runner, url: str) -> str | None:
+    """Fetch a JSON endpoint and return its non-empty ``commit`` field, or ``None``."""
     response = runner.http_get(url, timeout=HTTP_TIMEOUT_SECONDS)
     if not response.ok:
         return None
@@ -258,6 +300,37 @@ def _fetch_commit(runner: Runner, url: str) -> str | None:
     if isinstance(commit, str) and commit.strip():
         return commit.strip()
     return None
+
+
+def _read_stage_review(settings: Settings) -> StageReviewStatus:
+    path = state_file_path(settings.stage_state_dir)
+    if not path.exists():
+        return StageReviewStatus(state="none")
+    try:
+        state = load_stage_state(settings.stage_state_dir)
+    except StageStateError:
+        return StageReviewStatus(state="unknown")
+
+    queued = tuple(entry.commit[:8] for entry in state.queue)
+    if state.current is None:
+        return StageReviewStatus(
+            state="none",
+            queue_count=len(queued),
+            queued_commits=queued,
+        )
+    if state.current.state == "waiting_for_check":
+        return StageReviewStatus(
+            state="waiting_for_check",
+            commit=state.current.commit[:8],
+            since=state.current.deployed_at or state.current.started_at,
+            queue_count=len(queued),
+            queued_commits=queued,
+        )
+    return StageReviewStatus(
+        state="free",
+        queue_count=len(queued),
+        queued_commits=queued,
+    )
 
 
 def parse_staging_status(output: str) -> tuple[str, str | None]:
@@ -493,6 +566,7 @@ def plan_status_steps(settings: Settings) -> list[str]:
             f"test queue ({settings.test_queue_path}), newest active ~/sum-*.txt label, "
             "and free disk space"
         ),
+        f"Read staging review state from {state_file_path(settings.stage_state_dir)}",
         f"Read last entry from {settings.release_log_path}",
     ]
 
@@ -500,11 +574,11 @@ def plan_status_steps(settings: Settings) -> list[str]:
 def collect_status(settings: Settings, runner: Runner) -> StatusReport:
     """Gather all status checks concurrently within the 15-second budget."""
     with ThreadPoolExecutor(max_workers=6) as pool:
-        prod_server_fut = pool.submit(_fetch_commit, runner, f"{settings.prod_api_url}/readyz")
-        prod_web_fut = pool.submit(_fetch_commit, runner, f"{settings.prod_web_url}/app/build.json")
-        stg_server_fut = pool.submit(_fetch_commit, runner, f"{settings.staging_api_url}/readyz")
+        prod_server_fut = pool.submit(fetch_commit, runner, f"{settings.prod_api_url}/readyz")
+        prod_web_fut = pool.submit(fetch_commit, runner, f"{settings.prod_web_url}/app/build.json")
+        stg_server_fut = pool.submit(fetch_commit, runner, f"{settings.staging_api_url}/readyz")
         stg_web_fut = pool.submit(
-            _fetch_commit, runner, f"{settings.staging_web_url}/app/build.json"
+            fetch_commit, runner, f"{settings.staging_web_url}/app/build.json"
         )
         stg_status_fut = pool.submit(_fetch_staging_status, runner, settings)
         ssh_fut = pool.submit(_fetch_server_probe, runner, settings)
@@ -515,6 +589,8 @@ def collect_status(settings: Settings, runner: Runner) -> StatusReport:
         stg_web = stg_web_fut.result()
         staging_state, staging_switches_off = stg_status_fut.result()
         test_lock, disk, test_queue = ssh_fut.result()
+
+    stage_review = _read_stage_review(settings)
 
     last_release: ReleaseEntry | None = None
     last_release_error: str | None = None
@@ -541,4 +617,5 @@ def collect_status(settings: Settings, runner: Runner) -> StatusReport:
         last_release=last_release,
         last_release_error=last_release_error,
         test_queue=test_queue,
+        stage_review=stage_review,
     )

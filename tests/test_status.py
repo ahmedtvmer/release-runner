@@ -11,6 +11,13 @@ from release_runner.cli import main
 from release_runner.config import Settings
 from release_runner.release_log import ReleaseEntry, append_entry
 from release_runner.runner import CommandResult, HttpResult
+from release_runner.stage_state import (
+    QueueEntry,
+    StageCurrent,
+    StageState,
+    save_stage_state,
+    state_file_path,
+)
 from release_runner.status import (
     build_server_probe_command,
     collect_status,
@@ -44,6 +51,7 @@ def _make_settings(tmp_path: Path) -> Settings:
         github_repo="owner/repo",
         test_lock_path="/tmp/mayos-test.lock",
         release_log_path=tmp_path / "state" / "releases.jsonl",
+        stage_state_dir=tmp_path / "state",
     )
 
 
@@ -58,6 +66,7 @@ def _write_config_file(path: Path, settings: Settings) -> Path:
         f'github_repo = "{settings.github_repo}"',
         f'test_lock_path = "{settings.test_lock_path}"',
         f'release_log_path = "{settings.release_log_path.as_posix()}"',
+        f'stage_state_dir = "{settings.stage_state_dir.as_posix()}"',
     ]
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
     return path
@@ -450,3 +459,60 @@ def test_status_queue_states_preserve_hand_run_lock_and_disk(
     plain = report.format_plain()
     assert expected_plain in plain
     assert "Server test lock: held (by b1220 bbbbbbbb)" in plain
+
+
+def test_status_reports_stage_review_states_and_queue(tmp_path: Path) -> None:
+    settings = _make_settings(tmp_path)
+    fake = FakeRunner(
+        command_handler=lambda argv, _cwd, _t: (
+            CommandResult(argv=argv, returncode=0, stdout=SAMPLE_STAGING_OFF)
+            if argv[0] == "bash"
+            else CommandResult(argv=argv, returncode=0, stdout="LOCK:free\n")
+        )
+    )
+
+    # Missing staging.json -> "none", not an error.
+    report_none = collect_status(settings, fake)
+    assert report_none.stage_review.state == "none"
+    assert "  review:        none" in report_none.format_plain()
+    assert report_none.to_dict()["stage_review"]["state"] == "none"
+
+    # waiting_for_check with queued commits.
+    save_stage_state(
+        settings.stage_state_dir,
+        StageState(
+            current=StageCurrent(
+                commit="1a2b3c4d" * 5,
+                label="auth",
+                state="waiting_for_check",
+                deployed_at="2026-12-22T10:00:00Z",
+            ),
+            queue=(
+                QueueEntry(commit="aaaa1111" * 5, label="q1", queued_at="2026-12-22T10:05:00Z"),
+                QueueEntry(commit="bbbb2222" * 5, label="q2", queued_at="2026-12-22T10:06:00Z"),
+            ),
+        ),
+    )
+    report_wait = collect_status(settings, fake)
+    plain_wait = report_wait.format_plain()
+    assert "  review:        waiting for check since 2026-12-22T10:00:00Z, 1a2b3c4d" in plain_wait
+    assert "  stage queue:   2 (aaaa1111, bbbb2222)" in plain_wait
+    data_wait = report_wait.to_dict()["stage_review"]
+    assert data_wait["state"] == "waiting_for_check"
+    assert data_wait["queue_count"] == 2
+    assert data_wait["queued_commits"] == ["aaaa1111", "bbbb2222"]
+
+    # Reviewed -> "free".
+    save_stage_state(
+        settings.stage_state_dir,
+        StageState(current=StageCurrent(commit="1a2b3c4d" * 5, label="auth", state="ok")),
+    )
+    report_free = collect_status(settings, fake)
+    assert report_free.stage_review.state == "free"
+    assert "  review:        free" in report_free.format_plain()
+
+    # Malformed staging.json -> "unknown".
+    state_file_path(settings.stage_state_dir).write_text("{broken", encoding="utf-8")
+    report_bad = collect_status(settings, fake)
+    assert report_bad.stage_review.state == "unknown"
+    assert "  review:        unknown" in report_bad.format_plain()

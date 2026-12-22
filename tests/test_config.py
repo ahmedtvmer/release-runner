@@ -11,6 +11,7 @@ from release_runner.config import (
     ConfigError,
     default_config_path,
     default_release_log_path,
+    default_stage_state_dir,
     load_settings,
     resolve_config_path,
 )
@@ -116,6 +117,13 @@ def test_missing_required_field_names_field(tmp_path: Path, missing_key: str) ->
         ("test_app_image", "bad image"),
         ("test_extra_files", ["/abs/path.txt"]),
         ("test_extra_files", ["../escape.txt"]),
+        ("stage_web_shell", []),
+        ("stage_web_shell", [""]),
+        ("stage_web_branch", "main"),
+        ("stage_web_branch", "production"),
+        ("stage_web_branch", "Bad_Branch"),
+        ("gh_command", ""),
+        ("check_image", ""),
     ],
 )
 def test_invalid_field_names_field(tmp_path: Path, key: str, bad_value: object) -> None:
@@ -149,3 +157,43 @@ def test_test_queue_optional_defaults_and_extra_files_require_data_path(tmp_path
     loaded = load_settings(path=cfg_good)
     assert loaded.test_data_path == Path("/home/user/test-data")
     assert loaded.test_extra_files == ("data/private.json",)
+
+
+def test_stage_optional_defaults_and_overrides(tmp_path: Path) -> None:
+    cfg = _write_toml(tmp_path / "config.toml", VALID_CONFIG_DATA)
+    defaults = load_settings(path=cfg)
+    assert defaults.stage_server_path is None
+    assert defaults.stage_web_path is None
+    assert defaults.stage_web_shell == ("bash",)
+    assert defaults.gh_command == "gh"
+    assert defaults.checklist_dir is None
+    assert defaults.stage_state_dir == default_stage_state_dir()
+    assert defaults.stage_web_branch == "staging"
+    assert defaults.check_image == "Production Image Smoke Test"
+    assert defaults.check_app == "Mobile Tests"
+    assert defaults.check_lint == "Lint"
+    assert defaults.check_full_python == "Unit, Concurrency & Telemetry Tests"
+
+    custom: dict[str, object] = dict(VALID_CONFIG_DATA)
+    custom.update(
+        {
+            "stage_server_path": "~/mayos-srv",
+            "stage_web_path": "~/mayos-web",
+            "stage_web_shell": ["wsl", "-e", "bash"],
+            "gh_command": "/opt/gh cli/gh",
+            "checklist_dir": "~/checklists",
+            "stage_state_dir": "~/state-dir",
+            "stage_web_branch": "staging-v2",
+            "check_image": "Custom Image",
+        }
+    )
+    cfg_custom = _write_toml(tmp_path / "custom.toml", custom)
+    loaded = load_settings(path=cfg_custom)
+    assert loaded.stage_server_path == Path("~/mayos-srv").expanduser()
+    assert loaded.stage_web_path == Path("~/mayos-web").expanduser()
+    assert loaded.stage_web_shell == ("wsl", "-e", "bash")
+    assert loaded.gh_command == "/opt/gh cli/gh"
+    assert loaded.checklist_dir == Path("~/checklists").expanduser()
+    assert loaded.stage_state_dir == Path("~/state-dir").expanduser()
+    assert loaded.stage_web_branch == "staging-v2"
+    assert loaded.check_image == "Custom Image"

@@ -21,3 +21,16 @@ test_python_image_tag_file = "/etc/mayos/image.env"
 test_app_image = "mayos-app:latest"
 test_data_path = "/home/user/mayos-test-data"
 test_extra_files = []
+
+# Optional staging deploy settings (required when running 'release-runner stage <commit>')
+stage_server_path = "/path/to/MAYOS-stage-server"
+stage_web_path = "/path/to/MAYOS-stage-web"
+stage_web_shell = ["bash"]
+gh_command = "gh"
+checklist_dir = "/path/to/checklists"
+stage_state_dir = "~/.local/state/release-runner"
+stage_web_branch = "staging"
+check_image = "Production Image Smoke Test"
+check_app = "Mobile Tests"
+check_lint = "Lint"
+check_full_python = "Unit, Concurrency & Telemetry Tests"
