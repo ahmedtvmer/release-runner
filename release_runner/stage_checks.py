@@ -50,7 +50,7 @@ def evaluate_check_state(check_runs: Sequence[Mapping[str, Any]], check_name: st
     return "green"
 
 
-def _fetch_check_runs(
+def fetch_check_runs(
     runner: Runner,
     settings: Settings,
     sha: str,
@@ -75,6 +75,9 @@ def _fetch_check_runs(
     if len(runs) != len(payload["check_runs"]):
         return None, "malformed check-run entry in GitHub response"
     return runs, None
+
+
+_fetch_check_runs = fetch_check_runs
 
 
 def _is_non_python_only_path(path: str) -> bool:
@@ -104,7 +107,7 @@ def _git_tree_hash(runner: Runner, settings: Settings, rev_spec: str) -> str | N
     return value or None
 
 
-def _find_identical_app_ancestor(
+def find_identical_app_ancestor(
     settings: Settings,
     runner: Runner,
     sha: str,
@@ -141,7 +144,7 @@ def _find_identical_app_ancestor(
             continue
 
         checked_on_gh += 1
-        runs, err = _fetch_check_runs(runner, settings, ancestor)
+        runs, err = fetch_check_runs(runner, settings, ancestor)
         if runs is None:
             return "unreadable", ancestor, err
 
@@ -157,6 +160,9 @@ def _find_identical_app_ancestor(
     return "none", None, None
 
 
+_find_identical_app_ancestor = find_identical_app_ancestor
+
+
 def _format_simple_check_failure(label: str, check_name: str, state: str) -> str:
     if state == "pending":
         return f"{label} ({check_name}) is still running; wait and try again."
@@ -167,7 +173,7 @@ def _format_simple_check_failure(label: str, check_name: str, state: str) -> str
 
 def check_stage_gate(settings: Settings, runner: Runner, sha: str) -> GateResult:
     """Evaluate all four staging gate checks and return a complete ``GateResult``."""
-    check_runs, gh_error = _fetch_check_runs(runner, settings, sha)
+    check_runs, gh_error = fetch_check_runs(runner, settings, sha)
     if check_runs is None:
         return GateResult(
             passed=False,
@@ -247,7 +253,7 @@ def check_stage_gate(settings: Settings, runner: Runner, sha: str) -> GateResult
                 f"App tests ({settings.check_app}) are still running; wait and try again."
             )
     else:  # missing
-        anc_outcome, anc_sha, anc_err = _find_identical_app_ancestor(settings, runner, sha)
+        anc_outcome, anc_sha, anc_err = find_identical_app_ancestor(settings, runner, sha)
         if anc_outcome == "green" and anc_sha is not None:
             notes.append(
                 f"App tests ({settings.check_app}): passed on identical-app ancestor {anc_sha[:8]}."

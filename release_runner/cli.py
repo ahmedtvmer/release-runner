@@ -11,6 +11,19 @@ from pathlib import Path
 from release_runner import __version__
 from release_runner.config import ConfigError, Settings, load_settings
 from release_runner.runner import Runner, SubprocessRunner
+from release_runner.ship import (
+    ShipError,
+    plan_rollback_steps,
+    plan_ship_approved_steps,
+    plan_ship_preview_steps,
+    plan_ship_rehearse_steps,
+    plan_ship_resume_steps,
+    rollback_command,
+    ship_approved,
+    ship_preview,
+    ship_rehearse,
+    ship_resume,
+)
 from release_runner.stage import (
     StageError,
     drop_from_queue,
@@ -205,6 +218,67 @@ def build_parser() -> argparse.ArgumentParser:
         help="Remove a queued commit from the staging queue (7+ hex prefix).",
     )
 
+    ship_parser = subparsers.add_parser(
+        "ship",
+        parents=[shared],
+        help="Check, approve, rehearse, or resume a production release.",
+    )
+    ship_parser.add_argument(
+        "commit",
+        nargs="?",
+        default=None,
+        help="Git commit hash (7 to 40 hex characters) to check or release.",
+    )
+    ship_parser.add_argument(
+        "--approved",
+        default=None,
+        metavar="TEXT",
+        help="Owner's approval text to release the previewed commit to production.",
+    )
+    ship_parser.add_argument(
+        "--resume",
+        action="store_true",
+        help="Continue an interrupted release, rollback, or rehearsal.",
+    )
+    ship_parser.add_argument(
+        "--rehearse",
+        action="store_true",
+        help="Run the release flow against staging instead of production.",
+    )
+    ship_parser.add_argument(
+        "--fail",
+        choices=("web", "health"),
+        default=None,
+        dest="fail_mode",
+        help="Inject a deliberate failure during --rehearse (web or health).",
+    )
+
+    rollback_parser = subparsers.add_parser(
+        "rollback",
+        parents=[shared],
+        help="Preview or execute a production rollback.",
+    )
+    rollback_parser.add_argument(
+        "--reason",
+        default=None,
+        metavar="TEXT",
+        help="Reason for rolling back production (omit to preview only).",
+    )
+    rollback_parser.add_argument(
+        "--server",
+        default=None,
+        metavar="COMMIT",
+        dest="server_commit",
+        help="Explicit server commit to roll back to (must be paired with --web).",
+    )
+    rollback_parser.add_argument(
+        "--web",
+        default=None,
+        metavar="COMMIT",
+        dest="web_commit",
+        help="Explicit web commit to roll back to (must be paired with --server).",
+    )
+
     return parser
 
 
@@ -359,6 +433,95 @@ def _handle_stage(
     )
 
 
+def _handle_ship(
+    args: argparse.Namespace,
+    runner: Runner,
+    settings: Settings,
+    clock: Clock | None,
+) -> int:
+    if args.resume:
+        if (
+            args.commit is not None
+            or args.approved is not None
+            or args.rehearse
+            or args.fail_mode is not None
+        ):
+            raise ShipError(
+                "--resume cannot be combined with <commit>, --approved, --rehearse, or --fail."
+            )
+    else:
+        if args.commit is None:
+            raise ShipError("Provide <commit> or --resume.")
+        if args.approved is not None and (args.rehearse or args.fail_mode is not None):
+            raise ShipError("--approved cannot be combined with --rehearse or --fail.")
+        if args.fail_mode is not None and not args.rehearse:
+            raise ShipError("--fail is only valid with --rehearse.")
+
+    dry_run = bool(getattr(args, "dry_run", False))
+
+    if args.resume:
+        if dry_run:
+            return _print_dry_run("ship --resume", plan_ship_resume_steps(settings))
+        return ship_resume(settings, runner, clock=clock)
+
+    if args.rehearse:
+        if dry_run:
+            steps = plan_ship_rehearse_steps(
+                settings, commit=args.commit, fail_mode=args.fail_mode
+            )
+            return _print_dry_run("ship --rehearse", steps)
+        return ship_rehearse(
+            settings,
+            runner,
+            commit=args.commit,
+            fail_mode=args.fail_mode,
+            clock=clock,
+        )
+
+    if args.approved is not None:
+        if dry_run:
+            steps = plan_ship_approved_steps(
+                settings, commit=args.commit, approval_text=args.approved
+            )
+            return _print_dry_run("ship --approved", steps)
+        return ship_approved(
+            settings,
+            runner,
+            commit=args.commit,
+            approval_text=args.approved,
+            clock=clock,
+        )
+
+    if dry_run:
+        return _print_dry_run("ship", plan_ship_preview_steps(settings, commit=args.commit))
+    return ship_preview(settings, runner, commit=args.commit)
+
+
+def _handle_rollback(
+    args: argparse.Namespace,
+    runner: Runner,
+    settings: Settings,
+    clock: Clock | None,
+) -> int:
+    dry_run = bool(getattr(args, "dry_run", False))
+    if dry_run:
+        steps = plan_rollback_steps(
+            settings,
+            reason=args.reason,
+            server_commit=args.server_commit,
+            web_commit=args.web_commit,
+        )
+        return _print_dry_run("rollback", steps)
+    return rollback_command(
+        settings,
+        runner,
+        reason=args.reason,
+        server_commit=args.server_commit,
+        web_commit=args.web_commit,
+        clock=clock,
+    )
+
+
 def main(
     argv: Sequence[str] | None = None,
     *,
@@ -380,8 +543,14 @@ def main(
         if args.command == "stage":
             settings = load_settings(path=getattr(args, "config", None), env=env)
             return _handle_stage(args, active_runner, settings, clock)
+        if args.command == "ship":
+            settings = load_settings(path=getattr(args, "config", None), env=env)
+            return _handle_ship(args, active_runner, settings, clock)
+        if args.command == "rollback":
+            settings = load_settings(path=getattr(args, "config", None), env=env)
+            return _handle_rollback(args, active_runner, settings, clock)
         parser.error(f"Unknown command: {args.command}")
-    except (ConfigError, TestQueueError, StageError) as exc:
+    except (ConfigError, TestQueueError, StageError, ShipError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 2
 

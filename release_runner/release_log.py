@@ -25,6 +25,11 @@ class ReleaseEntry:
     ended_at: str | None = None
     result: str = "unknown"
     rollback: bool = False
+    previous_server_commit: str | None = None
+    previous_web_commit: str | None = None
+    server_commit: str | None = None
+    web_commit: str | None = None
+    reason: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -36,6 +41,11 @@ class ReleaseEntry:
             "ended_at": self.ended_at,
             "result": self.result,
             "rollback": self.rollback,
+            "previous_server_commit": self.previous_server_commit,
+            "previous_web_commit": self.previous_web_commit,
+            "server_commit": self.server_commit,
+            "web_commit": self.web_commit,
+            "reason": self.reason,
         }
 
     @classmethod
@@ -49,7 +59,17 @@ class ReleaseEntry:
             raise ReleaseLogError("Release log field 'tickets' must be a list of strings")
 
         optional_strings: dict[str, str | None] = {}
-        for field_name in ("approval_text", "approval_time", "started_at", "ended_at"):
+        for field_name in (
+            "approval_text",
+            "approval_time",
+            "started_at",
+            "ended_at",
+            "previous_server_commit",
+            "previous_web_commit",
+            "server_commit",
+            "web_commit",
+            "reason",
+        ):
             val = data.get(field_name)
             if val is not None and not isinstance(val, str):
                 raise ReleaseLogError(f"Release log field '{field_name}' must be a string or null")
@@ -72,6 +92,11 @@ class ReleaseEntry:
             ended_at=optional_strings["ended_at"],
             result=result.strip(),
             rollback=rollback,
+            previous_server_commit=optional_strings["previous_server_commit"],
+            previous_web_commit=optional_strings["previous_web_commit"],
+            server_commit=optional_strings["server_commit"],
+            web_commit=optional_strings["web_commit"],
+            reason=optional_strings["reason"],
         )
 
 

@@ -52,6 +52,14 @@ class DeployJobError(Exception):
     """Expected validation, git, upload, or remote deploy job error."""
 
 
+class DeployJobUnknownError(DeployJobError):
+    """Raised when a deploy job may have started on the server, so its state is unknown."""
+
+
+class DeployConnectionError(DeployJobError):
+    """Raised when SSH could not connect to the server (timeout or exit code 255)."""
+
+
 def _is_ssh_transport_failure(res: CommandResult) -> bool:
     return res.timed_out or res.returncode == 255
 
@@ -276,12 +284,12 @@ def _recover_started_job(
             try:
                 jobs = json.loads(res.stdout)
             except json.JSONDecodeError as exc:
-                raise DeployJobError(
+                raise DeployJobUnknownError(
                     f"Lost connection during start and could not read server job list ({exc}). "
                     "Check the server deploy list and container status before trying again."
                 ) from exc
             if not isinstance(jobs, list):
-                raise DeployJobError(
+                raise DeployJobUnknownError(
                     "Lost connection during start and got an unexpected job list format. "
                     "Check the server deploy list and container status before trying again."
                 )
@@ -300,7 +308,7 @@ def _recover_started_job(
                 (now - first_readable_at) >= START_RECONNECT_EMPTY_LIST_WAIT_SECONDS
                 or now >= deadline
             ):
-                raise DeployJobError(
+                raise DeployJobUnknownError(
                     "Lost connection while starting the release job, and no matching job was "
                     "found on the server. Check the server deploy list and container status "
                     "before trying again."
@@ -310,7 +318,7 @@ def _recover_started_job(
 
         if not _is_ssh_transport_failure(res):
             detail = _strip_error_prefix(res.stderr) or f"SSH exited with code {res.returncode}"
-            raise DeployJobError(
+            raise DeployJobUnknownError(
                 f"Lost connection while starting the release job, and checking the server failed "
                 f"({detail}). Check the server deploy list and container status before trying "
                 "again."
@@ -318,7 +326,7 @@ def _recover_started_job(
 
         last_error = _strip_error_prefix(res.stderr) or f"SSH exited with code {res.returncode}"
         if clock.monotonic() >= deadline:
-            raise DeployJobError(
+            raise DeployJobUnknownError(
                 f"Lost connection while starting the release job and could not reconnect within "
                 f"2 minutes ({last_error}). Check the server deploy list and container status "
                 "before trying again."
@@ -412,9 +420,9 @@ def start_job(
     try:
         view = json.loads(start_res.stdout)
     except json.JSONDecodeError as exc:
-        raise DeployJobError(f"Invalid JSON from server deploy start: {exc}") from exc
+        raise DeployJobUnknownError(f"Invalid JSON from server deploy start: {exc}") from exc
     if not isinstance(view, dict) or not isinstance(view.get("id"), str):
-        raise DeployJobError("Server deploy start response did not include a job id.")
+        raise DeployJobUnknownError("Server deploy start response did not include a job id.")
     return view
 
 
@@ -573,6 +581,10 @@ def read_health(
     res = run_ssh(runner, settings.ssh_target, cmd, timeout=SSH_DEPLOY_TIMEOUT_SECONDS)
     if not res.ok:
         detail = _strip_error_prefix(res.stderr) or f"SSH exited with code {res.returncode}"
+        if _is_ssh_transport_failure(res):
+            raise DeployConnectionError(
+                f"Could not read health for {validated_container}: {detail}"
+            )
         raise DeployJobError(f"Could not read health for {validated_container}: {detail}")
 
     try:

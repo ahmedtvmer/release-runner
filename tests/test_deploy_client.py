@@ -11,7 +11,9 @@ import pytest
 
 from release_runner.config import Settings
 from release_runner.deploy_client import (
+    DeployConnectionError,
     DeployJobError,
+    DeployJobUnknownError,
     list_jobs,
     read_health,
     show_job,
@@ -478,3 +480,83 @@ def test_show_list_and_read_health(tmp_path: Path) -> None:
             container="mayos-api",
             since="2026-12-23T12:00:00Z",
         )
+
+
+def test_start_job_raises_unknown_error_when_state_is_uncertain(tmp_path: Path) -> None:
+    settings = _make_settings(tmp_path)
+
+    def invalid_json_handler(argv: tuple[str, ...], _c: Path | None, _t: float) -> CommandResult:
+        if argv[0] == "ssh" and "PRESENT" in argv[-1]:
+            return CommandResult(argv=argv, returncode=0, stdout="PRESENT\n")
+        if argv[0] == "git" and "archive" in argv:
+            _touch_archive_output(argv)
+            return CommandResult(argv=argv, returncode=0)
+        if argv[0] == "scp":
+            return CommandResult(argv=argv, returncode=0)
+        if argv[0] == "ssh" and "start --request" in argv[-1]:
+            return CommandResult(argv=argv, returncode=0, stdout="{bad-json")
+        return CommandResult(argv=argv, returncode=0)
+
+    with pytest.raises(DeployJobUnknownError, match="Invalid JSON"):
+        start_job(
+            settings,
+            FakeRunner(command_handler=invalid_json_handler),
+            kind="pull",
+            commit=SHA_A,
+            container="mayos-api",
+            clock=FakeClock(),
+        )
+
+    def refused_handler(argv: tuple[str, ...], _c: Path | None, _t: float) -> CommandResult:
+        if argv[0] == "ssh" and "PRESENT" in argv[-1]:
+            return CommandResult(argv=argv, returncode=0, stdout="PRESENT\n")
+        if argv[0] == "git" and "archive" in argv:
+            _touch_archive_output(argv)
+            return CommandResult(argv=argv, returncode=0)
+        if argv[0] == "scp":
+            return CommandResult(argv=argv, returncode=0)
+        if argv[0] == "ssh" and "start --request" in argv[-1]:
+            return CommandResult(argv=argv, returncode=1, stderr="Error: deploy lock busy")
+        return CommandResult(argv=argv, returncode=0)
+
+    with pytest.raises(DeployJobError, match="deploy lock busy") as exc_info:
+        start_job(
+            settings,
+            FakeRunner(command_handler=refused_handler),
+            kind="pull",
+            commit=SHA_A,
+            container="mayos-api",
+            clock=FakeClock(),
+        )
+    assert not isinstance(exc_info.value, DeployJobUnknownError)
+
+
+def test_read_health_distinguishes_connection_error_from_server_error(tmp_path: Path) -> None:
+    settings = _make_settings(tmp_path)
+
+    conn_runner = FakeRunner(
+        command_handler=lambda argv, _c, _t: CommandResult(
+            argv=argv, returncode=255, stderr="Connection refused"
+        )
+    )
+    with pytest.raises(DeployConnectionError):
+        read_health(
+            settings,
+            conn_runner,
+            container="mayos-api",
+            since="2026-12-23T12:00:00Z",
+        )
+
+    srv_runner = FakeRunner(
+        command_handler=lambda argv, _c, _t: CommandResult(
+            argv=argv, returncode=1, stderr="Error: container not found"
+        )
+    )
+    with pytest.raises(DeployJobError, match="container not found") as exc_info:
+        read_health(
+            settings,
+            srv_runner,
+            container="mayos-api",
+            since="2026-12-23T12:00:00Z",
+        )
+    assert not isinstance(exc_info.value, DeployConnectionError)
