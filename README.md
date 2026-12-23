@@ -142,6 +142,12 @@ Setting up the two stage checkouts:
 - Keep both checkouts clean; `stage` refuses if either checkout has uncommitted changes, detaches them to the target commit during deploy, and puts them back afterwards.
 - Place any local env file or licensed build inputs that `deploy/deploy_server.sh` or `scripts/deploy_web.sh` need inside those dedicated checkouts (ignored by git so `git status --porcelain` stays clean).
 
+### Detached server deploy job and test queue hold
+
+Server-side production (`pull` / `rollback`) and staging server deploys run as a detached background job via `server_deploy.py` under the same queue root (`~/.release-runner/deploys/<job id>/`). Because the worker detaches from SSH and ignores `SIGHUP`, a release or rollback finishes on the server even if the PC sleeps or disconnects, and the PC can reconnect to read the final state and container health (error signatures only; log messages never leave the server).
+
+While a deploy job is running, it holds `<root>/deploy.lock`. The server test queue (`server_queue.py`) checks this lock before starting any new test run and waits with status `waiting_for: "a release"` until the deploy finishes; a test run that is already running is allowed to finish normally.
+
 ## Development
 
 ```bash

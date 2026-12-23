@@ -2275,3 +2275,149 @@ def test_unpack_rejects_parent_traversal_entry(tmp_path: Path) -> None:
     assert final["result"] == "never_started"
     assert docker.started_runs == []
     assert not (store.run_dir(view["id"]) / "evil").exists()
+
+
+# ---------------------------------------------------------------------------
+# Deploy hold (deploy.lock)
+# ---------------------------------------------------------------------------
+
+
+def test_deploy_lock_holds_new_runs_and_resumes_after_release(tmp_path: Path) -> None:
+    root = tmp_path / "queue"
+    store = sq.QueueStore(root)
+    clock = FakeClock()
+
+    _make_archive(store.incoming_dir, "held.tar.gz")
+    view = store.enqueue(
+        _base_request(tmp_path, label="held-run", archive="held.tar.gz"),
+        clock.now(),
+    )
+
+    deploy_fd = sq.acquire_nonblocking_lock(store.deploy_lock_path)
+    assert deploy_fd is not None
+    saw_waiting_for_release: list[bool] = []
+
+    def on_sleep(clk: FakeClock, _secs: float) -> None:
+        nonlocal deploy_fd
+        if len(clk.sleeps) == 1:
+            current = store.show_view(view["id"])
+            saw_waiting_for_release.append(current["waiting_for"] == "a release")
+            assert current["status"] == "waiting"
+            assert "waiting (a release)" in sq._format_list_plain(
+                store.list_views(worker_alive=True, free_bytes=OK_DISK)
+            )
+            assert "Waiting:    a release" in sq._format_run_plain(current)
+            if deploy_fd is not None:
+                sq.release_lock_fd(deploy_fd)
+                deploy_fd = None
+
+    clock.on_sleep = on_sleep
+
+    def run_factory(
+        args: tuple[str, ...],
+        _out: Path,
+        _fds: tuple[int, ...],
+    ) -> FakeContainerHandle:
+        report_dir = _extract_mount_host(args, "/rr-report")
+        _write_jsonl(
+            report_dir / "events.jsonl",
+            [
+                {"event": "session_start"},
+                {"event": "collection_finish", "total": 1},
+                {
+                    "event": "test_done",
+                    "nodeid": "tests/test_sample.py::test_ok",
+                    "outcome": "passed",
+                    "message": "",
+                },
+                {"event": "session_finish", "exitstatus": 0},
+            ],
+        )
+        return FakeContainerHandle(on_poll=lambda _n: 0)
+
+    docker = FakeDockerClient(run_factory=run_factory)
+    worker = sq.QueueWorker(store, docker, clock=clock, disk_free_fn=lambda _p: OK_DISK)
+    try:
+        worker.run_forever()
+    finally:
+        if deploy_fd is not None:
+            sq.release_lock_fd(deploy_fd)
+
+    assert saw_waiting_for_release == [True]
+    assert store.show_view(view["id"])["result"] == "passed"
+
+
+def test_deploy_lock_does_not_disturb_already_running_run(tmp_path: Path) -> None:
+    root = tmp_path / "queue"
+    store = sq.QueueStore(root)
+    clock = FakeClock()
+
+    _make_archive(store.incoming_dir, "r1.tar.gz")
+    _make_archive(store.incoming_dir, "r2.tar.gz")
+    v1 = store.enqueue(
+        _base_request(tmp_path, label="active-run", archive="r1.tar.gz"),
+        clock.now(),
+    )
+    clock.advance(1)
+    v2 = store.enqueue(
+        _base_request(tmp_path, label="queued-run", archive="r2.tar.gz"),
+        clock.now(),
+    )
+
+    deploy_fd_holder: list[int | None] = [None]
+
+    def run_factory(
+        args: tuple[str, ...],
+        _out: Path,
+        _fds: tuple[int, ...],
+    ) -> FakeContainerHandle:
+        name = _extract_flag_value(args, "--name")
+        report_dir = _extract_mount_host(args, "/rr-report")
+        if name == f"rr-{v1['id']}":
+            def on_poll(poll_no: int) -> int | None:
+                if poll_no == 1:
+                    # Acquire deploy.lock while run 1 is already running.
+                    deploy_fd_holder[0] = sq.acquire_nonblocking_lock(store.deploy_lock_path)
+                    _write_jsonl(
+                        report_dir / "events.jsonl",
+                        [{"event": "session_start"}, {"event": "collection_finish", "total": 1}],
+                    )
+                    return None
+                _write_jsonl(
+                    report_dir / "events.jsonl",
+                    [
+                        {
+                            "event": "test_done",
+                            "nodeid": "tests/test_sample.py::test_ok",
+                            "outcome": "passed",
+                            "message": "",
+                        },
+                        {"event": "session_finish", "exitstatus": 0},
+                    ],
+                )
+                return 0
+
+            return FakeContainerHandle(on_poll=on_poll)
+        return FakeContainerHandle(on_poll=lambda _n: 0)
+
+    docker = FakeDockerClient(run_factory=run_factory)
+    worker = sq.QueueWorker(
+        store,
+        docker,
+        clock=clock,
+        disk_free_fn=lambda _p: OK_DISK,
+        max_wait_cycles=2,
+    )
+    try:
+        worker.run_forever()
+    finally:
+        if deploy_fd_holder[0] is not None:
+            sq.release_lock_fd(deploy_fd_holder[0])
+
+    # Run 1 finished undisturbed; run 2 stayed waiting for "a release".
+    assert store.show_view(v1["id"])["result"] == "passed"
+    assert docker.killed == []
+    v2_view = store.show_view(v2["id"])
+    assert v2_view["status"] == "waiting"
+    assert v2_view["waiting_for"] == "a release"
+
