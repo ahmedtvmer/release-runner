@@ -11,6 +11,7 @@ from release_runner.cli import main
 from release_runner.config import Settings
 from release_runner.release_log import ReleaseEntry, append_entry
 from release_runner.runner import CommandResult, HttpResult
+from release_runner.ship_state import ShipState, save_ship_state, ship_state_path
 from release_runner.stage_state import (
     QueueEntry,
     StageCurrent,
@@ -516,3 +517,70 @@ def test_status_reports_stage_review_states_and_queue(tmp_path: Path) -> None:
     report_bad = collect_status(settings, fake)
     assert report_bad.stage_review.state == "unknown"
     assert "  review:        unknown" in report_bad.format_plain()
+
+
+def test_status_reports_unfinished_ship_operation(tmp_path: Path) -> None:
+    settings = _make_settings(tmp_path)
+    fake = FakeRunner(
+        command_handler=lambda argv, _cwd, _t: (
+            CommandResult(argv=argv, returncode=0, stdout=SAMPLE_STAGING_OFF)
+            if argv[0] == "bash"
+            else CommandResult(argv=argv, returncode=0, stdout="LOCK:free\n")
+        )
+    )
+
+    # Absent ship.json -> None.
+    report_none = collect_status(settings, fake)
+    assert report_none.release_in_progress is None
+    assert "Release in progress" not in report_none.format_plain()
+    assert report_none.to_dict()["release_in_progress"] is None
+
+    # Unfinished ship.json in phase 'web'.
+    save_ship_state(
+        settings.stage_state_dir,
+        ShipState(
+            operation="ship",
+            commit="1a2b3c4d" * 5,
+            phase="web",
+            started_at="2026-12-23T10:00:00Z",
+            previous_server_commit="9f8e7d6c" * 5,
+            previous_web_commit="9f8e7d6c" * 5,
+            old_schema=10,
+            new_schema=10,
+        ),
+    )
+    report_active = collect_status(settings, fake)
+    plain = report_active.format_plain()
+    assert (
+        "Release in progress: 1a2b3c4d, phase web; continue with release-runner ship --resume"
+        in plain
+    )
+    data = report_active.to_dict()["release_in_progress"]
+    assert data["in_progress"] is True
+    assert data["commit"] == "1a2b3c4d"
+    assert data["phase"] == "web"
+
+    # Finished ship.json -> not shown.
+    save_ship_state(
+        settings.stage_state_dir,
+        ShipState(
+            operation="ship",
+            commit="1a2b3c4d" * 5,
+            phase="done",
+            started_at="2026-12-23T10:00:00Z",
+            previous_server_commit="9f8e7d6c" * 5,
+            previous_web_commit="9f8e7d6c" * 5,
+            old_schema=10,
+            new_schema=10,
+        ),
+    )
+    report_done = collect_status(settings, fake)
+    assert report_done.release_in_progress is None
+    assert "Release in progress" not in report_done.format_plain()
+
+    # Malformed ship.json -> unknown.
+    ship_state_path(settings.stage_state_dir).write_text("{broken", encoding="utf-8")
+    report_bad = collect_status(settings, fake)
+    assert report_bad.release_in_progress is not None
+    assert report_bad.release_in_progress.error is not None
+    assert "Release in progress: unknown" in report_bad.format_plain()

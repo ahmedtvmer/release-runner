@@ -16,6 +16,9 @@ CONFIG_ENV_VAR = "RELEASE_RUNNER_CONFIG"
 DEFAULT_TEST_QUEUE_PATH = "~/.release-runner"
 DEFAULT_TEST_PYTHON_IMAGE = "mayos-api"
 DEFAULT_STAGE_WEB_SHELL = ("bash",)
+DEFAULT_SHIP_WEB_SHELL = ("bash",)
+DEFAULT_PROD_CONTAINER = "mayos-api-1"
+DEFAULT_STAGING_CONTAINER = "mayos-staging-api-staging-1"
 DEFAULT_GH_COMMAND = "gh"
 DEFAULT_STAGE_WEB_BRANCH = "staging"
 DEFAULT_CHECK_IMAGE = "Production Image Smoke Test"
@@ -24,6 +27,7 @@ DEFAULT_CHECK_LINT = "Lint"
 DEFAULT_CHECK_FULL_PYTHON = "Unit, Concurrency & Telemetry Tests"
 
 STAGE_WEB_BRANCH_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,40}$")
+CONTAINER_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
 FORBIDDEN_STAGE_WEB_BRANCHES = frozenset({"main", "production"})
 
 
@@ -58,6 +62,10 @@ class Settings:
     stage_server_path: Path | None = None
     stage_web_path: Path | None = None
     stage_web_shell: tuple[str, ...] = DEFAULT_STAGE_WEB_SHELL
+    ship_web_path: Path | None = None
+    ship_web_shell: tuple[str, ...] = DEFAULT_SHIP_WEB_SHELL
+    prod_container: str = DEFAULT_PROD_CONTAINER
+    staging_container: str = DEFAULT_STAGING_CONTAINER
     gh_command: str = DEFAULT_GH_COMMAND
     checklist_dir: Path | None = None
     stage_state_dir: Path = field(default_factory=default_stage_state_dir)
@@ -150,21 +158,44 @@ def _validate_docker_image(value: str, key: str, source: Path) -> str:
     return value
 
 
-def _validate_stage_web_shell(raw: object, source: Path) -> tuple[str, ...]:
+def _validate_shell_command(raw: object, key: str, source: Path) -> tuple[str, ...]:
     if not isinstance(raw, list) or not raw:
         raise ConfigError(
-            f"Invalid setting 'stage_web_shell' in {source}: "
+            f"Invalid setting '{key}' in {source}: "
             "must be a non-empty list of non-empty strings"
         )
     cleaned: list[str] = []
     for item in raw:
         if not isinstance(item, str) or not item.strip():
             raise ConfigError(
-                f"Invalid setting 'stage_web_shell' in {source}: "
+                f"Invalid setting '{key}' in {source}: "
                 "entries must be non-empty strings"
             )
         cleaned.append(item.strip())
     return tuple(cleaned)
+
+
+def _validate_container_name(
+    value: str,
+    key: str,
+    source: Path,
+    *,
+    must_contain_staging: bool,
+) -> str:
+    if not CONTAINER_NAME_RE.fullmatch(value):
+        raise ConfigError(
+            f"Invalid setting '{key}' in {source}: not a valid container name"
+        )
+    has_staging = "staging" in value.lower()
+    if must_contain_staging and not has_staging:
+        raise ConfigError(
+            f"Invalid setting '{key}' in {source}: must contain 'staging'"
+        )
+    if not must_contain_staging and has_staging:
+        raise ConfigError(
+            f"Invalid setting '{key}' in {source}: must not contain 'staging'"
+        )
+    return value
 
 
 def _validate_stage_web_branch(value: str, source: Path) -> str:
@@ -316,7 +347,37 @@ def load_settings(
 
     stage_web_shell = DEFAULT_STAGE_WEB_SHELL
     if "stage_web_shell" in data:
-        stage_web_shell = _validate_stage_web_shell(data["stage_web_shell"], config_path)
+        stage_web_shell = _validate_shell_command(
+            data["stage_web_shell"], "stage_web_shell", config_path
+        )
+
+    ship_web_path: Path | None = None
+    if "ship_web_path" in data:
+        ship_web_path = Path(_require_string(data, "ship_web_path", config_path)).expanduser()
+
+    ship_web_shell = DEFAULT_SHIP_WEB_SHELL
+    if "ship_web_shell" in data:
+        ship_web_shell = _validate_shell_command(
+            data["ship_web_shell"], "ship_web_shell", config_path
+        )
+
+    prod_container = DEFAULT_PROD_CONTAINER
+    if "prod_container" in data:
+        prod_container = _validate_container_name(
+            _require_string(data, "prod_container", config_path),
+            "prod_container",
+            config_path,
+            must_contain_staging=False,
+        )
+
+    staging_container = DEFAULT_STAGING_CONTAINER
+    if "staging_container" in data:
+        staging_container = _validate_container_name(
+            _require_string(data, "staging_container", config_path),
+            "staging_container",
+            config_path,
+            must_contain_staging=True,
+        )
 
     gh_command = DEFAULT_GH_COMMAND
     if "gh_command" in data:
@@ -378,6 +439,10 @@ def load_settings(
         stage_server_path=stage_server_path,
         stage_web_path=stage_web_path,
         stage_web_shell=stage_web_shell,
+        ship_web_path=ship_web_path,
+        ship_web_shell=ship_web_shell,
+        prod_container=prod_container,
+        staging_container=staging_container,
         gh_command=gh_command,
         checklist_dir=checklist_dir,
         stage_state_dir=stage_state_dir,

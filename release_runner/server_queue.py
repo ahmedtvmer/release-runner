@@ -925,6 +925,7 @@ class QueueStore:
         self.runs_dir = self.root / "runs"
         self.queue_lock_path = self.root / "queue.lock"
         self.worker_lock_path = self.root / "worker.lock"
+        self.deploy_lock_path = self.root / "deploy.lock"
         self.worker_log_path = self.root / "worker.log"
 
     def ensure_layout(self) -> None:
@@ -1219,6 +1220,13 @@ class QueueWorker:
                         return
                     candidate_lock_path = Path(waiting[0][0]["lock_path"])
 
+                # Hold new test runs while a release job holds deploy.lock.
+                if is_file_locked(self.store.deploy_lock_path):
+                    self._set_waiting_for("a release")
+                    wait_cycles += 1
+                    self.clock.sleep(LOCK_RETRY_SECONDS)
+                    continue
+
                 # Check disk space before taking the test lock.
                 if self.disk_free_fn(self.store.root) < MIN_FREE_DISK_BYTES:
                     self._set_waiting_for("disk space")
@@ -1236,29 +1244,42 @@ class QueueWorker:
 
                 # Choose the next run ONLY AFTER holding the test lock.
                 chosen: tuple[dict[str, Any], dict[str, Any]] | None = None
+                hold_for_release = False
                 try:
                     with file_lock(self.store.queue_lock_path):
                         waiting = self._load_waiting_runs()
                         if not waiting:
                             continue
-                        next_req, next_state = waiting[0]
-                        if Path(next_req["lock_path"]) != candidate_lock_path:
-                            continue
-                        next_state["status"] = "running"
-                        next_state["started_at"] = format_utc(self.clock.now())
-                        next_state["waiting_for"] = None
-                        self.store.write_state(next_state["id"], next_state)
-                        for _, other_state in waiting[1:]:
-                            if other_state.get("waiting_for") != "another run":
-                                other_state["waiting_for"] = "another run"
-                                self.store.write_state(other_state["id"], other_state)
-                        chosen = (next_req, next_state)
+                        if is_file_locked(self.store.deploy_lock_path):
+                            for _, waiting_state in waiting:
+                                if waiting_state.get("waiting_for") != "a release":
+                                    waiting_state["waiting_for"] = "a release"
+                                    self.store.write_state(waiting_state["id"], waiting_state)
+                            hold_for_release = True
+                        else:
+                            next_req, next_state = waiting[0]
+                            if Path(next_req["lock_path"]) != candidate_lock_path:
+                                continue
+                            next_state["status"] = "running"
+                            next_state["started_at"] = format_utc(self.clock.now())
+                            next_state["waiting_for"] = None
+                            self.store.write_state(next_state["id"], next_state)
+                            for _, other_state in waiting[1:]:
+                                if other_state.get("waiting_for") != "another run":
+                                    other_state["waiting_for"] = "another run"
+                                    self.store.write_state(other_state["id"], other_state)
+                            chosen = (next_req, next_state)
 
                     if chosen is not None:
                         wait_cycles = 0
                         self._execute_run(chosen[0], chosen[1], test_lock_fd)
                 finally:
                     release_lock_fd(test_lock_fd)
+
+                if hold_for_release:
+                    wait_cycles += 1
+                    self.clock.sleep(LOCK_RETRY_SECONDS)
+                    continue
         finally:
             if not worker_released:
                 release_lock_fd(worker_fd)

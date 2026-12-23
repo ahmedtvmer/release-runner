@@ -64,3 +64,37 @@ def test_missing_commit_raises_release_log_error(tmp_path: Path) -> None:
     log_path.write_text('{"result": "succeeded"}\n', encoding="utf-8")
     with pytest.raises(ReleaseLogError, match="commit"):
         read_entries(log_path)
+
+
+def test_extended_fields_round_trip_and_old_lines_load(tmp_path: Path) -> None:
+    log_path = tmp_path / "releases.jsonl"
+    old_line = (
+        '{"commit":"old1111","tickets":["#10"],"approval_text":"ok",'
+        '"approval_time":"2026-12-19T10:00:00Z","started_at":"2026-12-19T10:01:00Z",'
+        '"ended_at":"2026-12-19T10:06:00Z","result":"succeeded","rollback":false}\n'
+    )
+    log_path.write_text(old_line, encoding="utf-8")
+
+    new_entry = ReleaseEntry(
+        commit="2" * 40,
+        tickets=("#1115",),
+        approval_text="approved",
+        approval_time="2026-12-23T10:00:00Z",
+        started_at="2026-12-23T10:00:00Z",
+        ended_at="2026-12-23T10:08:00Z",
+        result="released",
+        rollback=False,
+        previous_server_commit="1" * 40,
+        previous_web_commit="1" * 40,
+        server_commit="2" * 40,
+        web_commit="2" * 40,
+        reason=None,
+    )
+    append_entry(log_path, new_entry)
+
+    entries = read_entries(log_path)
+    assert len(entries) == 2
+    assert entries[0].commit == "old1111"
+    assert entries[0].previous_server_commit is None
+    assert entries[0].reason is None
+    assert entries[1] == new_entry

@@ -323,24 +323,33 @@ def _worker_source_path() -> Path:
     return Path(__file__).resolve().parent / "server_queue.py"
 
 
-def _install_worker(runner: Runner, settings: Settings) -> None:
-    worker_path = _worker_source_path()
+def install_server_script(
+    runner: Runner,
+    settings: Settings,
+    script_name: str,
+    *,
+    source_path: Path | None = None,
+) -> None:
+    """Upload a server-side script under its content hash and atomically update its symlink."""
+    script_path = source_path or (Path(__file__).resolve().parent / script_name)
     try:
-        worker_bytes = worker_path.read_bytes()
+        script_bytes = script_path.read_bytes()
     except OSError as exc:
-        raise TestQueueError(f"Could not read local server_queue.py: {exc}") from exc
+        raise TestQueueError(f"Could not read local {script_name}: {exc}") from exc
 
-    digest = hashlib.sha256(worker_bytes).hexdigest()[:12]
-    versioned_name = f"server_queue-{digest}.py"
+    stem = Path(script_name).stem
+    suffix = Path(script_name).suffix
+    digest = hashlib.sha256(script_bytes).hexdigest()[:12]
+    versioned_name = f"{stem}-{digest}{suffix}"
     qdir = quote_remote_path(settings.test_queue_path)
-    link_tmp = f".server_queue.py.link.{secrets.token_hex(4)}"
+    link_tmp = f".{script_name}.link.{secrets.token_hex(4)}"
 
     check_cmd = (
         f"QDIR={qdir}; "
         'mkdir -p "$QDIR/incoming" && '
         f'if [ -f "$QDIR/{versioned_name}" ]; then '
         f'ln -s {shlex.quote(versioned_name)} "$QDIR/{link_tmp}" && '
-        f'mv -Tf "$QDIR/{link_tmp}" "$QDIR/server_queue.py" && '
+        f'mv -Tf "$QDIR/{link_tmp}" "$QDIR/{script_name}" && '
         'echo "PRESENT"; '
         'else echo "MISSING"; fi'
     )
@@ -354,7 +363,7 @@ def _install_worker(runner: Runner, settings: Settings) -> None:
         detail = _strip_error_prefix(check_res.stderr) or (
             f"SSH exited with code {check_res.returncode}"
         )
-        raise TestQueueError(f"Could not check remote test queue worker: {detail}")
+        raise TestQueueError(f"Could not check remote {script_name}: {detail}")
 
     if "PRESENT" in check_res.stdout.splitlines():
         return
@@ -363,20 +372,20 @@ def _install_worker(runner: Runner, settings: Settings) -> None:
     remote_part = f"{settings.test_queue_path.rstrip('/')}/{part_name}"
     scp_res = run_scp(
         runner,
-        worker_path,
+        script_path,
         settings.ssh_target,
         remote_part,
         timeout=SCP_UPLOAD_TIMEOUT_SECONDS,
     )
     if not scp_res.ok:
         detail = scp_res.stderr.strip() or f"scp exited with code {scp_res.returncode}"
-        raise TestQueueError(f"Could not upload server_queue.py: {detail}")
+        raise TestQueueError(f"Could not upload {script_name}: {detail}")
 
     activate_cmd = (
         f"QDIR={qdir}; "
         f'mv -f "$QDIR/{part_name}" "$QDIR/{versioned_name}" && '
         f'ln -s {shlex.quote(versioned_name)} "$QDIR/{link_tmp}" && '
-        f'mv -Tf "$QDIR/{link_tmp}" "$QDIR/server_queue.py"'
+        f'mv -Tf "$QDIR/{link_tmp}" "$QDIR/{script_name}"'
     )
     act_res = run_ssh(
         runner,
@@ -388,7 +397,16 @@ def _install_worker(runner: Runner, settings: Settings) -> None:
         detail = _strip_error_prefix(act_res.stderr) or (
             f"SSH exited with code {act_res.returncode}"
         )
-        raise TestQueueError(f"Could not install server_queue.py on server: {detail}")
+        raise TestQueueError(f"Could not install {script_name} on server: {detail}")
+
+
+def _install_worker(runner: Runner, settings: Settings) -> None:
+    install_server_script(
+        runner,
+        settings,
+        "server_queue.py",
+        source_path=_worker_source_path(),
+    )
 
 
 def _is_ssh_transport_failure(res: CommandResult) -> bool:

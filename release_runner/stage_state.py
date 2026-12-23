@@ -315,10 +315,17 @@ def drop_queued_commit(state: StageState, commit_prefix: str) -> tuple[StageStat
 
 
 class StageLock:
-    """Exclusive non-blocking OS file lock on ``staging.lock``."""
+    """Exclusive non-blocking OS file lock on a state directory lock file."""
 
-    def __init__(self, state_dir: Path) -> None:
-        self._path = lock_file_path(state_dir)
+    def __init__(
+        self,
+        state_dir: Path,
+        *,
+        filename: str = STAGE_LOCK_FILE,
+        busy_message: str = "Another stage command is running.",
+    ) -> None:
+        self._path = state_dir / filename
+        self._busy_message = busy_message
         self._handle: IO[bytes] | None = None
 
     def acquire(self) -> None:
@@ -326,7 +333,8 @@ class StageLock:
             self._path.parent.mkdir(parents=True, exist_ok=True)
             handle = self._path.open("a+b")
         except OSError as exc:
-            raise StageStateError(f"Could not open staging lock file {self._path}: {exc}") from exc
+            label = "staging lock file" if self._path.name == STAGE_LOCK_FILE else "lock file"
+            raise StageStateError(f"Could not open {label} {self._path}: {exc}") from exc
         try:
             if sys.platform == "win32":
                 import msvcrt
@@ -339,7 +347,7 @@ class StageLock:
                 fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError as exc:
             handle.close()
-            raise StageLockError("Another stage command is running.") from exc
+            raise StageLockError(self._busy_message) from exc
         self._handle = handle
 
     def release(self) -> None:

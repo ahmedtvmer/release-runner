@@ -34,3 +34,9 @@ check_image = "Production Image Smoke Test"
 check_app = "Mobile Tests"
 check_lint = "Lint"
 check_full_python = "Unit, Concurrency & Telemetry Tests"
+
+# Optional production ship and rollback settings
+ship_web_path = "/path/to/MAYOS-ship-web"
+ship_web_shell = ["bash"]
+prod_container = "mayos-api-1"
+staging_container = "mayos-staging-api-staging-1"

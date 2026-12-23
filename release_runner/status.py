@@ -12,6 +12,7 @@ from typing import Any
 from release_runner.config import DEFAULT_TEST_QUEUE_PATH, Settings
 from release_runner.release_log import ReleaseEntry, ReleaseLogError, read_last_entry
 from release_runner.runner import Runner, quote_remote_path, run_mayos_script, run_ssh
+from release_runner.ship_state import ShipStateError, load_ship_state, ship_state_path
 from release_runner.stage_state import StageStateError, load_stage_state, state_file_path
 
 HTTP_TIMEOUT_SECONDS = 4.0
@@ -148,6 +149,26 @@ class StageReviewStatus:
 
 
 @dataclass(frozen=True)
+class ShipOperationStatus:
+    """Unfinished ship, rollback, or rehearsal operation from ``ship.json``."""
+
+    in_progress: bool
+    operation: str | None = None
+    commit: str | None = None
+    phase: str | None = None
+    error: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "in_progress": self.in_progress,
+            "operation": self.operation,
+            "commit": self.commit,
+            "phase": self.phase,
+            "error": self.error,
+        }
+
+
+@dataclass(frozen=True)
 class StatusReport:
     """Full read-only status snapshot."""
 
@@ -159,6 +180,7 @@ class StatusReport:
     last_release_error: str | None = None
     test_queue: QueueStatus = QueueStatus(state="unknown")
     stage_review: StageReviewStatus = StageReviewStatus(state="none")
+    release_in_progress: ShipOperationStatus | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -170,6 +192,9 @@ class StatusReport:
             "disk": self.disk.to_dict(),
             "last_release": self.last_release.to_dict() if self.last_release else None,
             "last_release_error": self.last_release_error,
+            "release_in_progress": (
+                self.release_in_progress.to_dict() if self.release_in_progress else None
+            ),
         }
 
     def format_plain(self) -> str:
@@ -191,6 +216,15 @@ class StatusReport:
             f"Server disk free: {_format_disk(self.disk)}",
             f"Last release:     {_format_last_release(self.last_release, self.last_release_error)}",
         ]
+        if self.release_in_progress is not None:
+            if self.release_in_progress.error:
+                lines.append("Release in progress: unknown")
+            elif self.release_in_progress.in_progress:
+                lines.append(
+                    f"Release in progress: {self.release_in_progress.commit}, "
+                    f"phase {self.release_in_progress.phase}; "
+                    "continue with release-runner ship --resume"
+                )
         return "\n".join(lines)
 
 
@@ -330,6 +364,24 @@ def _read_stage_review(settings: Settings) -> StageReviewStatus:
         state="free",
         queue_count=len(queued),
         queued_commits=queued,
+    )
+
+
+def _read_ship_operation(settings: Settings) -> ShipOperationStatus | None:
+    path = ship_state_path(settings.stage_state_dir)
+    if not path.exists():
+        return None
+    try:
+        state = load_ship_state(settings.stage_state_dir)
+    except ShipStateError as exc:
+        return ShipOperationStatus(in_progress=False, error=str(exc))
+    if state is None or state.phase == "done":
+        return None
+    return ShipOperationStatus(
+        in_progress=True,
+        operation=state.operation,
+        commit=state.commit[:8],
+        phase=state.phase,
     )
 
 
@@ -567,6 +619,7 @@ def plan_status_steps(settings: Settings) -> list[str]:
             "and free disk space"
         ),
         f"Read staging review state from {state_file_path(settings.stage_state_dir)}",
+        f"Read ship operation state from {ship_state_path(settings.stage_state_dir)}",
         f"Read last entry from {settings.release_log_path}",
     ]
 
@@ -591,6 +644,7 @@ def collect_status(settings: Settings, runner: Runner) -> StatusReport:
         test_lock, disk, test_queue = ssh_fut.result()
 
     stage_review = _read_stage_review(settings)
+    release_in_progress = _read_ship_operation(settings)
 
     last_release: ReleaseEntry | None = None
     last_release_error: str | None = None
@@ -618,4 +672,5 @@ def collect_status(settings: Settings, runner: Runner) -> StatusReport:
         last_release_error=last_release_error,
         test_queue=test_queue,
         stage_review=stage_review,
+        release_in_progress=release_in_progress,
     )

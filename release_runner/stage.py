@@ -2,14 +2,28 @@
 
 from __future__ import annotations
 
-import json
 import sys
-from dataclasses import dataclass
+from collections.abc import Callable
 from pathlib import Path
 
 from release_runner.checklist import create_checklist, parse_tickets_arg
+from release_runner.checkouts import (
+    CHECKOUT_GIT_TIMEOUT_SECONDS,
+    FAILURE_TAIL_LINES,
+    LIVE_CHECK_INTERVAL_SECONDS,
+    LIVE_CHECK_TIMEOUT_SECONDS,
+    CheckoutError,
+    CheckoutSnapshot,
+    detach_checkout,
+    inspect_checkout,
+    is_ancestor,
+    poll_server_commit,
+    poll_web_build,
+    print_script_failure_tail,
+    restore_checkout,
+    unique_checkout_paths,
+)
 from release_runner.commits import (
-    GIT_TIMEOUT_SECONDS,
     CommitError,
     resolve_commit,
     validate_commit_input,
@@ -20,9 +34,7 @@ from release_runner.config import (
     Settings,
 )
 from release_runner.runner import (
-    CommandResult,
     Runner,
-    run_git,
     run_mayos_script,
 )
 from release_runner.stage_checks import check_stage_gate
@@ -41,7 +53,6 @@ from release_runner.stage_state import (
     utc_now_iso,
 )
 from release_runner.status import (
-    HTTP_TIMEOUT_SECONDS,
     SCRIPT_TIMEOUT_SECONDS,
     commits_match,
     fetch_commit,
@@ -51,26 +62,11 @@ from release_runner.test_queue import LABEL_RE, Clock, SystemClock
 
 SERVER_DEPLOY_TIMEOUT_SECONDS = 1800.0
 WEB_DEPLOY_TIMEOUT_SECONDS = 2400.0
-STAGE_GIT_TIMEOUT_SECONDS = 300.0
-LIVE_CHECK_TIMEOUT_SECONDS = 60.0
-LIVE_CHECK_INTERVAL_SECONDS = 5.0
-FAILURE_TAIL_LINES = 20
+STAGE_GIT_TIMEOUT_SECONDS = CHECKOUT_GIT_TIMEOUT_SECONDS
 
 
 class StageError(Exception):
     """Refusal or bad input for ``release-runner stage`` (exit code 2)."""
-
-
-@dataclass(frozen=True)
-class _CheckoutSnapshot:
-    path: Path
-    branch: str | None
-    sha: str | None
-
-    def describe(self) -> str:
-        if self.branch is not None:
-            return f"branch '{self.branch}'"
-        return f"detached commit {self.sha}"
 
 
 def _validate_stage_settings(settings: Settings) -> tuple[Path, Path, Path]:
@@ -124,150 +120,30 @@ def _validate_tickets(raw: str | None) -> tuple[int, ...] | None:
         raise StageError(str(exc)) from exc
 
 
-def _unique_checkout_paths(server_path: Path, web_path: Path) -> list[Path]:
-    if server_path.resolve() == web_path.resolve():
-        return [server_path]
-    return [server_path, web_path]
+def _inspect_checkout(runner: Runner, path: Path) -> CheckoutSnapshot:
+    try:
+        return inspect_checkout(runner, path, timeout=STAGE_GIT_TIMEOUT_SECONDS)
+    except CheckoutError as exc:
+        raise StageError(str(exc)) from exc
 
 
-def _inspect_checkout(runner: Runner, path: Path) -> _CheckoutSnapshot:
-    status_res = run_git(
-        runner,
-        ["status", "--porcelain"],
-        cwd=path,
-        timeout=STAGE_GIT_TIMEOUT_SECONDS,
-    )
-    if not status_res.ok:
-        detail = status_res.stderr.strip() or f"git status exited with code {status_res.returncode}"
-        raise StageError(f"Could not check git status in {path}: {detail}")
-    if status_res.stdout.strip():
-        raise StageError(f"Checkout {path} has uncommitted changes.")
-
-    sym_res = run_git(
-        runner,
-        ["symbolic-ref", "--quiet", "--short", "HEAD"],
-        cwd=path,
-        timeout=STAGE_GIT_TIMEOUT_SECONDS,
-    )
-    if sym_res.ok and sym_res.stdout.strip():
-        return _CheckoutSnapshot(path=path, branch=sym_res.stdout.strip(), sha=None)
-
-    head_res = run_git(
-        runner,
-        ["rev-parse", "--verify", "--quiet", "HEAD"],
-        cwd=path,
-        timeout=STAGE_GIT_TIMEOUT_SECONDS,
-    )
-    if head_res.ok and head_res.stdout.strip():
-        return _CheckoutSnapshot(path=path, branch=None, sha=head_res.stdout.strip())
-
-    raise StageError(f"Could not determine current branch or commit in {path}.")
-
-
-def _restore_checkout(runner: Runner, snapshot: _CheckoutSnapshot) -> None:
-    if snapshot.branch is not None:
-        args = ["checkout", "--quiet", "--force", snapshot.branch]
-    else:
-        assert snapshot.sha is not None
-        args = ["checkout", "--quiet", "--force", "--detach", snapshot.sha]
-
-    res = run_git(runner, args, cwd=snapshot.path, timeout=STAGE_GIT_TIMEOUT_SECONDS)
-    if not res.ok:
-        detail = res.stderr.strip() or f"git checkout exited with code {res.returncode}"
-        print(
-            f"WARNING: Could not restore checkout {snapshot.path} to {snapshot.describe()}: "
-            f"{detail}",
-            file=sys.stderr,
-            flush=True,
+def _detach_checkout(
+    runner: Runner,
+    path: Path,
+    sha: str,
+    *,
+    before_checkout: Callable[[], None] | None = None,
+) -> None:
+    try:
+        detach_checkout(
+            runner,
+            path,
+            sha,
+            timeout=STAGE_GIT_TIMEOUT_SECONDS,
+            before_checkout=before_checkout,
         )
-
-    post_status = run_git(
-        runner,
-        ["status", "--porcelain"],
-        cwd=snapshot.path,
-        timeout=STAGE_GIT_TIMEOUT_SECONDS,
-    )
-    if post_status.ok:
-        untracked = [
-            line[3:].strip()
-            for line in post_status.stdout.splitlines()
-            if line.startswith("?? ")
-        ]
-        if untracked:
-            print(
-                f"WARNING: Untracked file(s) left in {snapshot.path} (not deleted): "
-                f"{', '.join(untracked)}",
-                file=sys.stderr,
-                flush=True,
-            )
-
-
-def _is_ancestor(runner: Runner, repo_path: Path, older_sha: str, newer_sha: str) -> bool:
-    res = run_git(
-        runner,
-        ["merge-base", "--is-ancestor", older_sha, newer_sha],
-        cwd=repo_path,
-        timeout=GIT_TIMEOUT_SECONDS,
-    )
-    return res.returncode == 0 and not res.timed_out
-
-
-def _print_script_failure_tail(res: CommandResult) -> None:
-    raw = res.stderr if res.stderr.strip() else res.stdout
-    lines = raw.splitlines()
-    if not lines:
-        return
-    tail = lines[-FAILURE_TAIL_LINES:]
-    print("Last lines of output:", file=sys.stderr, flush=True)
-    for line in tail:
-        print(f"  {line}", file=sys.stderr, flush=True)
-
-
-def _poll_server_commit(
-    runner: Runner,
-    url: str,
-    sha: str,
-    clock: Clock,
-) -> str | None:
-    start = clock.monotonic()
-    while True:
-        live = fetch_commit(runner, url)
-        if commits_match(live, sha) is True:
-            return live
-        if (clock.monotonic() - start) >= LIVE_CHECK_TIMEOUT_SECONDS:
-            return None
-        clock.sleep(LIVE_CHECK_INTERVAL_SECONDS)
-
-
-def _poll_web_build(
-    runner: Runner,
-    settings: Settings,
-    sha: str,
-    clock: Clock,
-) -> tuple[str | None, bool]:
-    url = f"{settings.staging_web_url}/app/build.json?v={sha}"
-    expected_api = settings.staging_api_url.rstrip("/")
-    start = clock.monotonic()
-    while True:
-        response = runner.http_get(url, timeout=HTTP_TIMEOUT_SECONDS)
-        if response.ok:
-            try:
-                payload = json.loads(response.body)
-            except json.JSONDecodeError:
-                payload = None
-            if isinstance(payload, dict):
-                commit = payload.get("commit")
-                api_base_url = payload.get("api_base_url")
-                if (
-                    isinstance(commit, str)
-                    and commits_match(commit.strip(), sha) is True
-                    and isinstance(api_base_url, str)
-                    and api_base_url.strip().rstrip("/") == expected_api
-                ):
-                    return commit.strip(), bool(payload.get("dirty") is True)
-        if (clock.monotonic() - start) >= LIVE_CHECK_TIMEOUT_SECONDS:
-            return None, False
-        clock.sleep(LIVE_CHECK_INTERVAL_SECONDS)
+    except CheckoutError as exc:
+        raise StageError(str(exc)) from exc
 
 
 def _format_live_half(
@@ -461,7 +337,7 @@ def stage_commit(
                     (
                         entry
                         for entry in ahead
-                        if not _is_ancestor(runner, settings.mayos_path, entry.commit, sha)
+                        if not is_ancestor(runner, settings.mayos_path, entry.commit, sha)
                     ),
                     None,
                 )
@@ -489,35 +365,20 @@ def stage_commit(
                     covered_queue_commits.append(sha)
 
         # Inspect both checkouts for cleanliness BEFORE changing anything.
-        checkout_paths = _unique_checkout_paths(server_path, web_path)
+        checkout_paths = unique_checkout_paths(server_path, web_path)
         snapshots = [_inspect_checkout(runner, path) for path in checkout_paths]
 
-        moved_snapshots: list[_CheckoutSnapshot] = []
+        moved_snapshots: list[CheckoutSnapshot] = []
         deploying_saved = False
         started_at = utc_now_iso()
         try:
             for snap in snapshots:
-                try:
-                    resolve_commit(
-                        runner,
-                        snap.path,
-                        sha,
-                        timeout=STAGE_GIT_TIMEOUT_SECONDS,
-                    )
-                except CommitError as exc:
-                    raise StageError(str(exc)) from exc
-                moved_snapshots.append(snap)
-                co_res = run_git(
+                _detach_checkout(
                     runner,
-                    ["checkout", "--quiet", "--detach", sha],
-                    cwd=snap.path,
-                    timeout=STAGE_GIT_TIMEOUT_SECONDS,
+                    snap.path,
+                    sha,
+                    before_checkout=lambda s=snap: moved_snapshots.append(s),
                 )
-                if not co_res.ok:
-                    detail = (
-                        co_res.stderr.strip() or f"git checkout exited with {co_res.returncode}"
-                    )
-                    raise StageError(f"Could not detach {snap.path} to {sha[:8]}: {detail}")
 
             deploying_current = StageCurrent(
                 commit=sha,
@@ -542,7 +403,7 @@ def stage_commit(
                 timeout=SERVER_DEPLOY_TIMEOUT_SECONDS,
             )
             if not srv_res.ok:
-                _print_script_failure_tail(srv_res)
+                print_script_failure_tail(srv_res, max_lines=FAILURE_TAIL_LINES)
                 return _handle_deploy_failure(
                     settings,
                     runner,
@@ -555,11 +416,13 @@ def stage_commit(
                 )
 
             print("Checking that the staging server is running the new commit...", flush=True)
-            live_server_commit = _poll_server_commit(
+            live_server_commit = poll_server_commit(
                 runner,
                 f"{settings.staging_api_url}/readyz",
                 sha,
                 active_clock,
+                timeout=LIVE_CHECK_TIMEOUT_SECONDS,
+                interval=LIVE_CHECK_INTERVAL_SECONDS,
             )
             if live_server_commit is None:
                 return _handle_deploy_failure(
@@ -591,7 +454,7 @@ def stage_commit(
                 timeout=WEB_DEPLOY_TIMEOUT_SECONDS,
             )
             if not web_res.ok:
-                _print_script_failure_tail(web_res)
+                print_script_failure_tail(web_res, max_lines=FAILURE_TAIL_LINES)
                 return _handle_deploy_failure(
                     settings,
                     runner,
@@ -604,11 +467,14 @@ def stage_commit(
                 )
 
             print("Checking that the staging web app is running the new commit...", flush=True)
-            live_web_commit, web_dirty = _poll_web_build(
+            live_web_commit, web_dirty = poll_web_build(
                 runner,
-                settings,
+                settings.staging_web_url,
+                settings.staging_api_url,
                 sha,
                 active_clock,
+                timeout=LIVE_CHECK_TIMEOUT_SECONDS,
+                interval=LIVE_CHECK_INTERVAL_SECONDS,
             )
             if live_web_commit is None:
                 return _handle_deploy_failure(
@@ -723,7 +589,7 @@ def stage_commit(
             return 130
         finally:
             for snap in reversed(moved_snapshots):
-                _restore_checkout(runner, snap)
+                restore_checkout(runner, snap, timeout=STAGE_GIT_TIMEOUT_SECONDS)
     finally:
         lock.release()
 

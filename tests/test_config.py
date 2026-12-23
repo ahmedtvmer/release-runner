@@ -122,6 +122,12 @@ def test_missing_required_field_names_field(tmp_path: Path, missing_key: str) ->
         ("stage_web_branch", "main"),
         ("stage_web_branch", "production"),
         ("stage_web_branch", "Bad_Branch"),
+        ("ship_web_shell", []),
+        ("ship_web_shell", [""]),
+        ("prod_container", "mayos-staging-api-1"),
+        ("prod_container", "bad container"),
+        ("staging_container", "mayos-api-1"),
+        ("staging_container", "bad container"),
         ("gh_command", ""),
         ("check_image", ""),
     ],
@@ -197,3 +203,28 @@ def test_stage_optional_defaults_and_overrides(tmp_path: Path) -> None:
     assert loaded.stage_state_dir == Path("~/state-dir").expanduser()
     assert loaded.stage_web_branch == "staging-v2"
     assert loaded.check_image == "Custom Image"
+
+
+def test_ship_optional_defaults_and_overrides(tmp_path: Path) -> None:
+    cfg = _write_toml(tmp_path / "config.toml", VALID_CONFIG_DATA)
+    defaults = load_settings(path=cfg)
+    assert defaults.ship_web_path is None
+    assert defaults.ship_web_shell == ("bash",)
+    assert defaults.prod_container == "mayos-api-1"
+    assert defaults.staging_container == "mayos-staging-api-staging-1"
+
+    custom: dict[str, object] = dict(VALID_CONFIG_DATA)
+    custom.update(
+        {
+            "ship_web_path": "~/mayos-ship-web",
+            "ship_web_shell": ["wsl", "-e", "bash"],
+            "prod_container": "mayos-prod-api-1",
+            "staging_container": "mayos-staging-custom-1",
+        }
+    )
+    cfg_custom = _write_toml(tmp_path / "ship-custom.toml", custom)
+    loaded = load_settings(path=cfg_custom)
+    assert loaded.ship_web_path == Path("~/mayos-ship-web").expanduser()
+    assert loaded.ship_web_shell == ("wsl", "-e", "bash")
+    assert loaded.prod_container == "mayos-prod-api-1"
+    assert loaded.staging_container == "mayos-staging-custom-1"
