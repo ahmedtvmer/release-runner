@@ -40,6 +40,7 @@ from release_runner.deploy_client import (
     DeployConnectionError,
     DeployJobError,
     DeployJobUnknownError,
+    install_deploy_scripts,
     list_jobs,
     read_health,
     start_job,
@@ -353,6 +354,14 @@ def _print_job_output_tail(job: dict[str, Any] | None) -> None:
         print(f"  {line}", file=sys.stderr, flush=True)
 
 
+def _format_job_failure(label: str, job_id: str, view: dict[str, Any]) -> str:
+    base = f"{label} {job_id} finished with result {view.get('result')!r}"
+    raw_reason = view.get("reason")
+    if isinstance(raw_reason, str) and raw_reason.strip():
+        return f"{base}: {raw_reason.strip()}"
+    return f"{base}."
+
+
 def _print_recovery_steps(headline: str) -> None:
     print(headline, file=sys.stderr, flush=True)
     for line in SCHEMA_RECOVERY_STEPS:
@@ -574,6 +583,7 @@ def _run_rollback_phases(
             job_id = state.rollback_job_id
             if job_id is None and resuming:
                 try:
+                    install_deploy_scripts(settings, runner)
                     existing_jobs = list_jobs(settings, runner)
                 except DeployJobError as exc:
                     print(
@@ -657,10 +667,7 @@ def _run_rollback_phases(
                     return "unknown", state, live_server, None
                 if finished.get("result") != "succeeded":
                     server_ok = False
-                    server_err = (
-                        f"Server rollback job {job_id} finished with result "
-                        f"{finished.get('result')!r}."
-                    )
+                    server_err = _format_job_failure("Server rollback job", job_id, finished)
                     _print_job_output_tail(finished)
                 else:
                     polled = poll_server_commit(
@@ -1022,6 +1029,7 @@ def _run_release_from_state(
         if state.phase == "starting_server":
             if resuming:
                 try:
+                    install_deploy_scripts(settings, runner)
                     jobs = list_jobs(settings, runner)
                 except DeployJobError as exc:
                     print(
@@ -1179,9 +1187,8 @@ def _run_release_from_state(
                 else:
                     fail_reason = f"Server /readyz did not report {sha[:8]} within 60 seconds."
             else:
-                fail_reason = (
-                    f"Server deploy job {state.job_id} finished with result "
-                    f"{finished_job.get('result')!r}."
+                fail_reason = _format_job_failure(
+                    "Server deploy job", state.job_id, finished_job
                 )
 
             if not server_ok:
@@ -1671,6 +1678,7 @@ def ship_rehearse(
                     failures.append(str(exc))
             known_job_ids: tuple[str, ...] = ()
             try:
+                install_deploy_scripts(settings, runner)
                 jobs = list_jobs(settings, runner)
             except DeployJobError as exc:
                 failures.append(f"Could not list server jobs: {exc}")
@@ -1962,6 +1970,7 @@ def rollback_command(
 
     known_job_ids: tuple[str, ...] = ()
     try:
+        install_deploy_scripts(settings, runner)
         jobs = list_jobs(settings, runner)
     except DeployJobError as exc:
         failures.append(f"No running release job: could not list server jobs ({exc}).")
@@ -2109,6 +2118,10 @@ def plan_ship_preview_steps(settings: Settings, *, commit: str) -> list[str]:
         f"Resolve commit {validated} in {settings.mayos_path}",
         f"Verify no unfinished release in {ship_state_path(settings.stage_state_dir)}",
         (
+            "Install or update release-runner's server helper scripts (server_queue.py and "
+            "server_deploy.py) on the server before checking running jobs"
+        ),
+        (
             "Run all six production gate checks (origin/master, newer than production, "
             "full GitHub checks, matching staging run, kept web build, clean checkouts "
             "and no running server deploy job)"
@@ -2137,7 +2150,10 @@ def plan_ship_approved_steps(
     shell_str = " ".join(target.web_shell)
     return [
         f"Acquire ship.lock and staging.lock in {settings.stage_state_dir}",
-        f"Re-run the full production gate for {validated} and verify ship-preview.json matches",
+        (
+            "Install or update release-runner's server helper scripts and re-run the full "
+            f"production gate for {validated}, verifying ship-preview.json matches"
+        ),
         "Delete ship-preview.json and record starting_server in ship.json",
         (
             f"Start detached server deploy job (kind={target.deploy_kind}, "
@@ -2177,7 +2193,10 @@ def plan_ship_rehearse_steps(
     return [
         f"Print 'REHEARSAL on staging'{fail_note}",
         f"Acquire ship.lock and staging.lock in {settings.stage_state_dir}",
-        "Verify staging is not waiting_for_check and read live staging server and web commits",
+        (
+            "Install or update release-runner's server helper scripts, verify staging is not "
+            "waiting_for_check, and read live staging server and web commits"
+        ),
         (
             f"Start detached staging server job (kind={target.deploy_kind}, "
             f"container={target.container}) and wait for completion"
@@ -2202,7 +2221,10 @@ def plan_ship_resume_steps(settings: Settings) -> list[str]:
     return [
         f"Acquire ship.lock and staging.lock in {settings.stage_state_dir}",
         f"Read unfinished operation from {ship_state_path(settings.stage_state_dir)}",
-        "Continue from the saved phase without starting duplicate server deploy jobs",
+        (
+            "Install or update release-runner's server helper scripts if checking server jobs, "
+            "and continue from the saved phase without starting duplicate server deploy jobs"
+        ),
         "Mark ship.json done and append the final log entry when finished",
     ]
 
@@ -2237,7 +2259,10 @@ def plan_rollback_steps(
                 f"{settings.release_log_path}"
             )
         ),
-        "Check target ledger schema, kept web build, clean checkouts, and no running server jobs",
+        (
+            "Install or update release-runner's server helper scripts, then check target ledger "
+            "schema, kept web build, clean checkouts, and no running server jobs"
+        ),
     ]
     if reason is None:
         steps.append("Print rollback plan and exit 3 (dry preview without --reason)")

@@ -162,8 +162,10 @@ class ShipScenario:
         old_schema: int = 10,
         new_schema: int = 10,
         server_job_result: str = "succeeded",
+        server_job_reason: str | None = None,
         server_updates_live_on_fail: str | None = None,
         rollback_server_ok: bool = True,
+        rollback_job_reason: str | None = None,
         web_deploy_ok: bool = True,
         web_redeploy_ok: bool = True,
         web_corrupt_on_fail: bool = False,
@@ -177,6 +179,7 @@ class ShipScenario:
         detach_fail: bool = False,
         detach_interrupt: bool = False,
         pushed: bool = True,
+        install_fails: bool = False,
     ) -> None:
         self.settings = settings
         self.is_staging = is_staging
@@ -187,8 +190,10 @@ class ShipScenario:
         self.old_schema = old_schema
         self.new_schema = new_schema
         self.server_job_result = server_job_result
+        self.server_job_reason = server_job_reason
         self.server_updates_live_on_fail = server_updates_live_on_fail
         self.rollback_server_ok = rollback_server_ok
+        self.rollback_job_reason = rollback_job_reason
         self.web_deploy_ok = web_deploy_ok
         self.web_redeploy_ok = web_redeploy_ok
         self.web_corrupt_on_fail = web_corrupt_on_fail
@@ -202,6 +207,8 @@ class ShipScenario:
         self.detach_fail = detach_fail
         self.detach_interrupt = detach_interrupt
         self.pushed = pushed
+        self.install_fails = install_fails
+        self.deploy_script_installed = False
         self.events: list[str] = []
         self.health_calls = 0
         self.http_calls_count = 0
@@ -331,6 +338,15 @@ class ShipScenario:
 
         if argv[0] == "ssh":
             remote = argv[-1]
+            if 'echo "PRESENT"' in remote:
+                if self.install_fails:
+                    return CommandResult(argv=argv, returncode=255, stderr="ssh install failed")
+                return CommandResult(argv=argv, returncode=0, stdout="MISSING\n")
+            if "mv -Tf" in remote:
+                if "server_deploy.py" in remote:
+                    self.deploy_script_installed = True
+                    self.events.append("install:server_deploy.py")
+                return CommandResult(argv=argv, returncode=0)
             if "mkdir -p" in remote and "cat >" in remote:
                 return CommandResult(argv=argv, returncode=0)
             if "server_deploy.py" in remote:
@@ -388,13 +404,15 @@ class ShipScenario:
                                 if self.server_updates_live_on_fail == "NONE"
                                 else self.server_updates_live_on_fail
                             )
+                    reason_val = self.rollback_job_reason if is_rb else self.server_job_reason
                     view = {
                         "id": job_id,
                         "kind": job["kind"] if job else "pull",
                         "commit": commit,
                         "status": "finished",
                         "result": res_str,
-                        "output_tail": ["step 1", f"done ({res_str})"],
+                        "reason": reason_val,
+                        "output_tail": [] if reason_val else ["step 1", f"done ({res_str})"],
                     }
                     return CommandResult(argv=argv, returncode=0, stdout=json.dumps(view))
 
@@ -403,6 +421,13 @@ class ShipScenario:
                         override = self.list_jobs_override()
                         if override is not None:
                             return override
+                    if not self.deploy_script_installed:
+                        return CommandResult(
+                            argv=argv,
+                            returncode=2,
+                            stderr="python3: can't open file '.../server_deploy.py'",
+                        )
+                    self.events.append("server_list")
                     return CommandResult(argv=argv, returncode=0, stdout=json.dumps(self.jobs))
 
                 if " health " in remote:
@@ -940,7 +965,9 @@ def test_rollback_command_preview_execute_and_guards(tmp_path: Path) -> None:
 
     # Preview without --reason returns 3 and runs no deploy.
     assert rollback_command(settings, sc.runner, clock=FakeClock()) == 3
-    assert sc.events == []
+    assert not any(
+        e.startswith(("server_start:", "web_deploy", "web_redeploy:")) for e in sc.events
+    )
 
     # With --reason executes rollback (no 5-minute watch) and logs rollback=True.
     rc = rollback_command(settings, sc.runner, reason="Regression", clock=FakeClock())
@@ -2013,3 +2040,165 @@ def test_rollback_refuses_if_ship_state_changes_before_lock(tmp_path: Path) -> N
             clock=FakeClock(),
         )
     assert sc.started_jobs == []
+
+
+# ---------------------------------------------------------------------------
+# First rehearsal fixes: install before list, job reason surfaced
+# ---------------------------------------------------------------------------
+
+
+def test_install_deploy_scripts_runs_before_first_list_for_all_commands(tmp_path: Path) -> None:
+    # 1. ship preview
+    settings = _make_settings(tmp_path / "ship")
+    _prep_prod_prereqs(settings)
+    sc_ship = ShipScenario(settings)
+    assert ship_preview(settings, sc_ship.runner, commit=SHA_NEW) == 3
+    assert sc_ship.events.index("install:server_deploy.py") < sc_ship.events.index("server_list")
+
+    # 2. ship --rehearse
+    settings_reh = _make_settings(tmp_path / "rehearse")
+    assert settings_reh.stage_web_path is not None
+    kept_web_build_dir(
+        settings_reh.stage_web_path, settings_reh.stage_web_branch, SHA_OLD
+    ).mkdir(parents=True, exist_ok=True)
+    sc_reh = ShipScenario(settings_reh, is_staging=True)
+    assert ship_rehearse(settings_reh, sc_reh.runner, commit=SHA_NEW, clock=FakeClock()) == 0
+    assert sc_reh.events.index("install:server_deploy.py") < sc_reh.events.index("server_list")
+
+    # 3. rollback
+    settings_rb = _make_settings(tmp_path / "rb")
+    assert settings_rb.ship_web_path is not None
+    kept_web_build_dir(settings_rb.ship_web_path, "main", SHA_OLD).mkdir(
+        parents=True, exist_ok=True
+    )
+    sc_rb = ShipScenario(settings_rb, initial_server=SHA_NEW, initial_web=SHA_NEW)
+    assert (
+        rollback_command(
+            settings_rb,
+            sc_rb.runner,
+            reason="revert",
+            server_commit=SHA_OLD,
+            web_commit=SHA_OLD,
+            clock=FakeClock(),
+        )
+        == 0
+    )
+    assert sc_rb.events.index("install:server_deploy.py") < sc_rb.events.index("server_list")
+
+    # 4. ship --resume (starting_server and rolling_back_server), plus install failure keeps phase
+    settings_res = _make_settings(tmp_path / "resume")
+    assert settings_res.ship_web_path is not None
+    kept_web_build_dir(settings_res.ship_web_path, "main", SHA_OLD).mkdir(
+        parents=True, exist_ok=True
+    )
+    save_ship_state(
+        settings_res.stage_state_dir,
+        ShipState(
+            operation="ship",
+            commit=SHA_NEW,
+            phase="starting_server",
+            started_at="2026-12-23T10:00:00Z",
+            previous_server_commit=SHA_OLD,
+            previous_web_commit=SHA_OLD,
+            old_schema=10,
+            new_schema=10,
+        ),
+    )
+    sc_res_fail = ShipScenario(settings_res, install_fails=True)
+    assert ship_resume(settings_res, sc_res_fail.runner, clock=FakeClock()) == 1
+    still = load_ship_state(settings_res.stage_state_dir)
+    assert still is not None and still.phase == "starting_server"
+
+    sc_res_ok = ShipScenario(
+        settings_res,
+        existing_jobs=[
+            {"id": JOB_PULL, "kind": "pull", "commit": SHA_NEW, "status": "running"}
+        ],
+    )
+    assert ship_resume(settings_res, sc_res_ok.runner, clock=FakeClock()) == 0
+    assert (
+        sc_res_ok.events.index("install:server_deploy.py") < sc_res_ok.events.index("server_list")
+    )
+
+    save_ship_state(
+        settings_res.stage_state_dir,
+        ShipState(
+            operation="rollback",
+            commit=SHA_OLD,
+            phase="rolling_back_server",
+            started_at="2026-12-23T10:00:00Z",
+            previous_server_commit=SHA_NEW,
+            previous_web_commit=SHA_NEW,
+            old_schema=10,
+            new_schema=10,
+            target_web_commit=SHA_OLD,
+            script_commit=SHA_NEW,
+            reason="resume rb",
+        ),
+    )
+    sc_res_rb = ShipScenario(
+        settings_res,
+        initial_server=SHA_NEW,
+        initial_web=SHA_NEW,
+        existing_jobs=[
+            {"id": JOB_RB, "kind": "rollback", "commit": SHA_OLD, "status": "running"}
+        ],
+    )
+    assert ship_resume(settings_res, sc_res_rb.runner, clock=FakeClock()) == 0
+    assert (
+        sc_res_rb.events.index("install:server_deploy.py") < sc_res_rb.events.index("server_list")
+    )
+
+
+def test_job_reason_is_surfaced_in_output_state_and_log_for_release_and_rollback(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # 1. Release failure with job reason and empty output_tail.
+    settings = _make_settings(tmp_path / "rel")
+    _prep_prod_prereqs(settings)
+    rel_reason = "Could not unpack archive: absolute symlink under .claude"
+    sc = ShipScenario(
+        settings,
+        server_job_result="failed",
+        server_job_reason=rel_reason,
+    )
+    assert ship_preview(settings, sc.runner, commit=SHA_NEW) == 3
+    capsys.readouterr()
+    rc = ship_approved(
+        settings, sc.runner, commit=SHA_NEW, approval_text="go", clock=FakeClock()
+    )
+    assert rc == 1
+    assert rel_reason in capsys.readouterr().err
+    state = load_ship_state(settings.stage_state_dir)
+    assert state is not None and state.failure is not None and rel_reason in state.failure
+    entry = read_entries(settings.release_log_path)[-1]
+    assert entry.reason is not None and rel_reason in entry.reason
+
+    # 2. Rollback failure with job reason and empty output_tail.
+    settings2 = _make_settings(tmp_path / "rb")
+    assert settings2.ship_web_path is not None
+    kept_web_build_dir(settings2.ship_web_path, "main", SHA_OLD).mkdir(
+        parents=True, exist_ok=True
+    )
+    rb_reason = "Could not unpack archive: corrupt tarball"
+    sc_rb = ShipScenario(
+        settings2,
+        initial_server=SHA_NEW,
+        initial_web=SHA_NEW,
+        rollback_server_ok=False,
+        rollback_job_reason=rb_reason,
+    )
+    rc_rb = rollback_command(
+        settings2,
+        sc_rb.runner,
+        reason="revert",
+        server_commit=SHA_OLD,
+        web_commit=SHA_OLD,
+        clock=FakeClock(),
+    )
+    assert rc_rb == 1
+    assert rb_reason in capsys.readouterr().err
+    state2 = load_ship_state(settings2.stage_state_dir)
+    assert state2 is not None and state2.failure is not None and rb_reason in state2.failure
+    entry2 = read_entries(settings2.release_log_path)[-1]
+    assert entry2.reason is not None and rb_reason in entry2.reason

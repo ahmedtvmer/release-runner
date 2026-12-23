@@ -73,6 +73,7 @@ def _make_gate_runner(
     issues: dict[int, dict[str, Any]] | None = None,
     tree_hashes: dict[str, str] | None = None,
     ancestors: list[str] | None = None,
+    install_fails: bool = False,
 ) -> FakeRunner:
     runs_map = (
         check_runs_by_sha
@@ -85,6 +86,7 @@ def _make_gate_runner(
     issue_map = issues if issues is not None else {101: {"title": "Fix login flow"}}
     trees = tree_hashes or {}
     anc_list = ancestors or []
+    deploy_installed = [False]
 
     http_responses: dict[str, HttpResult] = {}
     if prod_server is not None:
@@ -186,8 +188,26 @@ def _make_gate_runner(
                         argv=argv, returncode=0, stdout=json.dumps(issue_map[num])
                     )
                 return CommandResult(argv=argv, returncode=1, stderr="not found")
-        if argv[0] == "ssh" and "server_deploy.py" in argv[-1] and "list" in argv[-1]:
-            return CommandResult(argv=argv, returncode=0, stdout=json.dumps(server_jobs))
+        if argv[0] == "scp":
+            return CommandResult(argv=argv, returncode=0)
+        if argv[0] == "ssh":
+            remote = argv[-1]
+            if 'echo "PRESENT"' in remote:
+                if install_fails:
+                    return CommandResult(argv=argv, returncode=255, stderr="ssh install failed")
+                return CommandResult(argv=argv, returncode=0, stdout="MISSING\n")
+            if "mv -Tf" in remote:
+                if "server_deploy.py" in remote:
+                    deploy_installed[0] = True
+                return CommandResult(argv=argv, returncode=0)
+            if "server_deploy.py" in remote and "list" in remote:
+                if not deploy_installed[0]:
+                    return CommandResult(
+                        argv=argv,
+                        returncode=2,
+                        stderr="python3: can't open file '.../server_deploy.py'",
+                    )
+                return CommandResult(argv=argv, returncode=0, stdout=json.dumps(server_jobs))
         return CommandResult(argv=argv, returncode=1, stderr=f"unexpected: {argv}")
 
     return FakeRunner(http_responses=http_responses, command_handler=handle_cmd)
@@ -480,3 +500,39 @@ def test_schema_rise_and_arabic_ticket_summary(tmp_path: Path) -> None:
     assert "Automatic rollback will NOT be possible." in summary
     assert "Player data is never touched" in summary
     assert "  - #202:\n    إصلاح تسجيل الدخول" in summary
+
+
+def test_gate_installs_deploy_scripts_before_list_and_reports_install_failure(
+    tmp_path: Path,
+) -> None:
+    settings = _make_settings(tmp_path)
+    assert settings.ship_web_path is not None
+    _create_kept_build(settings, SHA_OLD)
+    append_stage_log(
+        settings.stage_state_dir,
+        event="staged",
+        commit=SHA_NEW,
+        server_commit=SHA_NEW,
+        web_commit=SHA_NEW,
+    )
+
+    runner = _make_gate_runner(settings)
+    report = evaluate_production_gate(
+        settings, runner, SHA_NEW, ship_web_path=settings.ship_web_path
+    )
+    assert report.passed is True
+    ssh_cmds = [c.argv[-1] for c in runner.commands if c.argv[0] == "ssh"]
+    install_idx = next(
+        i for i, cmd in enumerate(ssh_cmds) if "mv -Tf" in cmd and "server_deploy.py" in cmd
+    )
+    list_idx = next(
+        i for i, cmd in enumerate(ssh_cmds) if "server_deploy.py" in cmd and "list" in cmd
+    )
+    assert install_idx < list_idx
+
+    runner_fail = _make_gate_runner(settings, install_fails=True)
+    report_fail = evaluate_production_gate(
+        settings, runner_fail, SHA_NEW, ship_web_path=settings.ship_web_path
+    )
+    assert report_fail.passed is False
+    assert any("No running release job:" in f for f in report_fail.failures)

@@ -31,6 +31,14 @@ from release_runner.test_queue import (
 )
 
 VALID_KINDS = frozenset({"pull", "rollback", "staging"})
+STAGING_ARCHIVE_EXCLUDES = (
+    ":(exclude).claude",
+    ":(exclude).agents",
+    ":(exclude)mobile",
+    ":(exclude).gitignore",
+    ":(exclude).vscode",
+    ":(exclude).idea",
+)
 COMMIT_RE = re.compile(r"^[0-9a-f]{40}$")
 JOB_ID_RE = re.compile(r"^\d{8}-\d{6}-(pull|rollback|staging)-[0-9a-f]{4}$")
 CONTAINER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
@@ -195,7 +203,7 @@ def _build_deploy_archive(
             commit,
             "--",
             ".",
-            ":(exclude)mobile",
+            *STAGING_ARCHIVE_EXCLUDES,
         ]
 
     res = run_git(
