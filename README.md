@@ -158,7 +158,8 @@ Before releasing, `ship <commit>` checks all six production gate rules (and list
 Usage:
 
 ```bash
-# 1. Check the gate, print the release summary, and save ship-preview.json (changes nothing)
+# 1. Check the gate, print the release summary, and save ship-preview.json
+#    (may install or update release-runner's helper script on the server; production is not touched)
 release-runner ship a1b2c3d
 
 # 2. Release with the owner's own approval words (re-checks the gate and preview)

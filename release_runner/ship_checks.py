@@ -22,7 +22,7 @@ from release_runner.checkouts import (
 )
 from release_runner.commits import GIT_TIMEOUT_SECONDS, CommitError, resolve_commit
 from release_runner.config import Settings
-from release_runner.deploy_client import DeployJobError, list_jobs
+from release_runner.deploy_client import DeployJobError, install_deploy_scripts, list_jobs
 from release_runner.runner import Runner, run_git
 from release_runner.stage_checks import (
     evaluate_check_state,
@@ -511,6 +511,7 @@ def evaluate_production_gate(
 
     known_job_ids: tuple[str, ...] = ()
     try:
+        install_deploy_scripts(settings, runner)
         jobs = list_jobs(settings, runner)
     except DeployJobError as exc:
         failures.append(f"No running release job: could not check server jobs ({exc}).")

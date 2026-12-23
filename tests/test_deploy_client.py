@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+import os
 import re
+import subprocess
 from pathlib import Path
 from typing import Any
 
@@ -14,13 +16,15 @@ from release_runner.deploy_client import (
     DeployConnectionError,
     DeployJobError,
     DeployJobUnknownError,
+    _build_deploy_archive,
     list_jobs,
     read_health,
     show_job,
     start_job,
     wait_for_job,
 )
-from release_runner.runner import CommandResult
+from release_runner.runner import CommandResult, SubprocessRunner
+from release_runner.server_deploy import _unpack_archive
 from tests.fakes import FakeRunner
 
 SHA_A = "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678"
@@ -87,7 +91,22 @@ def _extract_archive_name_from_scp(argv: tuple[str, ...]) -> str:
     [
         ("pull", "mayos-api", None, (SHA_A, "deploy/")),
         ("rollback", "mayos-api", SHA_B, (SHA_B, "deploy/")),
-        ("staging", "mayos-staging-api", None, (SHA_A, "--", ".", ":(exclude)mobile")),
+        (
+            "staging",
+            "mayos-staging-api",
+            None,
+            (
+                SHA_A,
+                "--",
+                ".",
+                ":(exclude).claude",
+                ":(exclude).agents",
+                ":(exclude)mobile",
+                ":(exclude).gitignore",
+                ":(exclude).vscode",
+                ":(exclude).idea",
+            ),
+        ),
     ],
 )
 def test_start_job_archive_args_and_installs_both_scripts(
@@ -560,3 +579,72 @@ def test_read_health_distinguishes_connection_error_from_server_error(tmp_path: 
             since="2026-12-23T12:00:00Z",
         )
     assert not isinstance(exc_info.value, DeployConnectionError)
+
+
+def test_staging_archive_excludes_claude_absolute_symlink_and_unpacks_safely(
+    tmp_path: Path,
+) -> None:
+    repo = tmp_path / "mayos-repo"
+    repo.mkdir()
+    claude_dir = repo / ".claude"
+    claude_dir.mkdir()
+    link_path = claude_dir / "abs-link"
+    try:
+        os.symlink(str(tmp_path.resolve()), link_path)
+    except OSError as exc:
+        pytest.skip(f"Symlinks are not permitted in this environment: {exc}")
+
+    (repo / "deploy").mkdir()
+    (repo / "deploy" / "deploy_server.sh").write_text("#!/bin/sh\necho ok\n", encoding="utf-8")
+    (repo / "app.py").write_text("print('ok')\n", encoding="utf-8")
+    (repo / ".gitignore").write_text("*.pyc\n", encoding="utf-8")
+    (repo / "mobile").mkdir()
+    (repo / "mobile" / "main.dart").write_text("void main() {}\n", encoding="utf-8")
+
+    def run_real_git(*args: str) -> str:
+        proc = subprocess.run(
+            ["git", *args],
+            cwd=repo,
+            capture_output=True,
+            text=True,
+            check=True,
+            shell=False,
+        )
+        return proc.stdout.strip()
+
+    run_real_git("init")
+    run_real_git("config", "user.name", "Test User")
+    run_real_git("config", "user.email", "tester")
+    run_real_git("add", ".")
+    run_real_git("commit", "-m", "initial")
+    sha = run_real_git("rev-parse", "HEAD")
+
+    settings = Settings(
+        mayos_path=repo,
+        ssh_target="deploy@203.0.113.10",
+        prod_api_url="https://api.example.invalid",
+        staging_api_url="https://staging-api.example.invalid",
+        prod_web_url="https://app.example.invalid",
+        staging_web_url="https://staging-app.example.invalid",
+        github_repo="owner/repo",
+        test_lock_path="/tmp/mayos-test.lock",
+        release_log_path=tmp_path / "state" / "releases.jsonl",
+    )
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    gz_path = _build_deploy_archive(
+        SubprocessRunner(),
+        settings,
+        kind="staging",
+        commit=sha,
+        script_commit=None,
+        tmp_dir=out_dir,
+    )
+    unpacked = tmp_path / "unpacked"
+    _unpack_archive(gz_path, unpacked)
+
+    assert (unpacked / "deploy" / "deploy_server.sh").is_file()
+    assert (unpacked / "app.py").is_file()
+    assert not (unpacked / ".claude").exists()
+    assert not (unpacked / "mobile").exists()
+    assert not (unpacked / ".gitignore").exists()
