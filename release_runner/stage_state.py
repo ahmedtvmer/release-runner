@@ -20,7 +20,11 @@ STAGE_LOG_FILE = "staging-log.jsonl"
 STAGE_LOCK_FILE = "staging.lock"
 STAGE_STATE_VERSION = 1
 
-VALID_CURRENT_STATES = frozenset({"deploying", "waiting_for_check", "ok", "problem", "failed"})
+# Production already runs this version, but nobody ever recorded a staging review for it.
+RELEASED_UNREVIEWED = "released_unreviewed"
+VALID_CURRENT_STATES = frozenset(
+    {"deploying", "waiting_for_check", "ok", "problem", "failed", RELEASED_UNREVIEWED}
+)
 
 
 class StageStateError(ValueError):
@@ -258,6 +262,47 @@ def append_stage_log(
             handle.write(line + "\n")
     except OSError as exc:
         raise StageStateError(f"Could not write staging log {path}: {exc}") from exc
+
+
+def read_stage_log(state_dir: Path) -> tuple[list[dict[str, Any]] | None, str | None]:
+    """Read ``staging-log.jsonl``. Return its events, or ``None`` and an error detail."""
+    path = log_file_path(state_dir)
+    if not path.exists():
+        return [], None
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except OSError as exc:
+        return None, f"could not read {path}: {exc}"
+
+    events: list[dict[str, Any]] = []
+    for line_no, raw_line in enumerate(lines, start=1):
+        stripped = raw_line.strip()
+        if not stripped:
+            continue
+        try:
+            payload = json.loads(stripped)
+        except json.JSONDecodeError as exc:
+            return None, f"malformed JSON on line {line_no} of {path}: {exc}"
+        if not isinstance(payload, dict):
+            return None, f"line {line_no} of {path} must be a JSON object"
+        event_name = payload.get("event")
+        commit_val = payload.get("commit")
+        if not isinstance(event_name, str) or not event_name.strip():
+            return None, f"line {line_no} of {path} is missing a valid 'event'"
+        if not isinstance(commit_val, str) or not commit_val.strip():
+            return None, f"line {line_no} of {path} is missing a valid 'commit'"
+        events.append(payload)
+    return events, None
+
+
+def staging_off_next_step(commit: str) -> str:
+    """Say what to do when staging switched off before ``commit`` was reviewed."""
+    return (
+        f"Staging is off, so {commit[:8]} cannot be opened there now. "
+        f"To check it, switch staging on again with: release-runner stage {commit}. "
+        "If you already checked it, record the result with: "
+        "release-runner stage --reviewed ok (or --reviewed problem --note \"what went wrong\")."
+    )
 
 
 def enqueue_commit(

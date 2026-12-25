@@ -28,7 +28,7 @@ from release_runner.stage_state import (
     log_file_path,
     save_stage_state,
 )
-from tests.fakes import FakeRunner
+from tests.fakes import FakeRunner, is_queue_list, logic_run, queue_list_result
 
 SHA_NEW = "1a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d"
 SHA_OLD = "9f8e7d6c5b4a39281706f5e4d3c2b1a09f8e7d6c"
@@ -149,6 +149,7 @@ def _build_stage_handler(
     ),
     ancestors: set[tuple[str, str]] | None = None,
     gh_issues: dict[int, dict[str, Any]] | None = None,
+    queue_runs: list[dict[str, Any]] | None = None,
 ) -> Any:
     dirty_set = dirty_paths or set()
     untracked_map = untracked_after or {}
@@ -157,6 +158,9 @@ def _build_stage_handler(
     restored_paths: set[Path] = set()
 
     def handler(argv: tuple[str, ...], cwd: Path | None, _timeout: float) -> CommandResult:
+        if is_queue_list(argv):
+            return queue_list_result(argv, [logic_run(sha)] if queue_runs is None else queue_runs)
+
         if argv[0] == "gh" and argv[1] == "api":
             if "/check-runs" in argv[2]:
                 return CommandResult(argv=argv, returncode=0, stdout=_all_green_gh())

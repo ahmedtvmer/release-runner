@@ -18,7 +18,7 @@ from release_runner.ship_checks import (
     parse_requirements_lock,
 )
 from release_runner.stage_state import append_stage_log, log_file_path
-from tests.fakes import FakeRunner
+from tests.fakes import FakeRunner, is_queue_list, logic_run, queue_list_result
 
 SHA_OLD = "1111111111111111111111111111111111111111"
 SHA_STAGED = "2222222222222222222222222222222222222222"
@@ -190,6 +190,8 @@ def _make_gate_runner(
                 return CommandResult(argv=argv, returncode=1, stderr="not found")
         if argv[0] == "scp":
             return CommandResult(argv=argv, returncode=0)
+        if is_queue_list(argv):
+            return queue_list_result(argv, [logic_run(SHA_NEW)])
         if argv[0] == "ssh":
             remote = argv[-1]
             if 'echo "PRESENT"' in remote:

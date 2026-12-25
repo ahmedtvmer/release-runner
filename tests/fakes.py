@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import json
 import threading
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 from release_runner.runner import CommandResult, HttpResult
 
@@ -21,6 +23,37 @@ class RecordedCommand:
 class RecordedHttp:
     url: str
     timeout: float
+
+
+LOGIC_TEST = "tests/test_player_check.py"
+
+
+def logic_run(commit: str, **changes: Any) -> dict[str, Any]:
+    """Build the server queue's view of one finished, passed logic check."""
+    run: dict[str, Any] = {
+        "id": "20261225-100000-logic-1a2b",
+        "commit": commit,
+        "kind": "python",
+        "full": False,
+        "tests": [LOGIC_TEST],
+        "status": "finished",
+        "result": "passed",
+        "reason": None,
+        "finished_at": "2026-12-25T10:05:00Z",
+        "failures": [],
+        "notes": [{"test": f"{LOGIC_TEST}::test_summary", "text": "20 passed, 2 skipped"}],
+        "transcripts": [],
+    }
+    run.update(changes)
+    return run
+
+
+def is_queue_list(argv: tuple[str, ...]) -> bool:
+    return argv[0] == "ssh" and "server_queue.py" in argv[-1] and argv[-1].endswith("list --json")
+
+
+def queue_list_result(argv: tuple[str, ...], runs: Sequence[dict[str, Any]]) -> CommandResult:
+    return CommandResult(argv=argv, returncode=0, stdout=json.dumps({"runs": list(runs)}))
 
 
 class FakeRunner:

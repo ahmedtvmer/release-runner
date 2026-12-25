@@ -25,6 +25,8 @@ DEFAULT_CHECK_IMAGE = "Production Image Smoke Test"
 DEFAULT_CHECK_APP = "Mobile Tests"
 DEFAULT_CHECK_LINT = "Lint"
 DEFAULT_CHECK_FULL_PYTHON = "Unit, Concurrency & Telemetry Tests"
+DEFAULT_LOGIC_CHECK_TEST = "tests/test_player_check.py"
+LOGIC_CHECK_TEST_RE = re.compile(r"^tests/(?:[A-Za-z0-9_]+/)*test_[A-Za-z0-9_]+\.py$")
 
 STAGE_WEB_BRANCH_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,40}$")
 CONTAINER_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
@@ -74,6 +76,7 @@ class Settings:
     check_app: str = DEFAULT_CHECK_APP
     check_lint: str = DEFAULT_CHECK_LINT
     check_full_python: str = DEFAULT_CHECK_FULL_PYTHON
+    logic_check_test: str = DEFAULT_LOGIC_CHECK_TEST
 
 
 def default_config_path() -> Path:
@@ -420,6 +423,15 @@ def load_settings(
         else DEFAULT_CHECK_FULL_PYTHON
     )
 
+    logic_check_test = DEFAULT_LOGIC_CHECK_TEST
+    if "logic_check_test" in data:
+        logic_check_test = _require_string(data, "logic_check_test", config_path)
+        if not LOGIC_CHECK_TEST_RE.fullmatch(logic_check_test):
+            raise ConfigError(
+                f"Invalid setting 'logic_check_test' in {config_path}: "
+                "must be a Python test file such as tests/test_player_check.py"
+            )
+
     return Settings(
         mayos_path=Path(mayos_path_str).expanduser(),
         ssh_target=ssh_target,
@@ -451,4 +463,5 @@ def load_settings(
         check_app=check_app,
         check_lint=check_lint,
         check_full_python=check_full_python,
+        logic_check_test=logic_check_test,
     )

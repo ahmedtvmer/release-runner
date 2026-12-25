@@ -46,10 +46,12 @@ from release_runner.deploy_client import (
     start_job,
     wait_for_job,
 )
+from release_runner.logic_checks import LogicCheckError, record_logic_check, validate_override
 from release_runner.release_log import ReleaseEntry, ReleaseLogError, append_entry, read_last_entry
 from release_runner.runner import Runner, run_git
 from release_runner.ship_checks import (
     SCHEMA_RECOVERY_STEPS,
+    ReleaseReport,
     evaluate_production_gate,
     fetch_origin_master,
     format_release_summary,
@@ -230,6 +232,22 @@ def _validate_text(text: str, *, flag: str) -> str:
     return text.strip()
 
 
+def _validate_logic_override(text: str | None) -> str | None:
+    try:
+        return validate_override(text)
+    except LogicCheckError as exc:
+        raise ShipError(str(exc)) from exc
+
+
+def _record_logic_check(settings: Settings, report: ReleaseReport) -> None:
+    if report.logic is None:
+        return
+    try:
+        record_logic_check(settings, report.commit, report.logic, command="ship")
+    except StageStateError as exc:
+        raise ShipError(str(exc)) from exc
+
+
 def _validate_fail_mode(fail_mode: str | None) -> str | None:
     if fail_mode is None:
         return None
@@ -392,6 +410,7 @@ def _record_entry(
         server_commit=server_commit,
         web_commit=web_commit,
         reason=reason if reason is not None else state.reason,
+        logic_override=state.logic_override,
     )
     _append_log_best_effort(target.log_path, entry)
 
@@ -1485,10 +1504,17 @@ def _run_release_from_state(
 # ---------------------------------------------------------------------------
 
 
-def ship_preview(settings: Settings, runner: Runner, *, commit: str) -> int:
+def ship_preview(
+    settings: Settings,
+    runner: Runner,
+    *,
+    commit: str,
+    logic_override: str | None = None,
+) -> int:
     """Check the production gate, print the release summary, and save ``ship-preview.json``."""
     target = build_production_target(settings)
     validated_commit = _validate_commit(commit)
+    owner_words = _validate_logic_override(logic_override)
     try:
         sha = resolve_commit(runner, settings.mayos_path, validated_commit)
     except CommitError as exc:
@@ -1497,7 +1523,11 @@ def ship_preview(settings: Settings, runner: Runner, *, commit: str) -> int:
     _ensure_no_unfinished_operation(settings.stage_state_dir)
 
     report = evaluate_production_gate(
-        settings, runner, sha, ship_web_path=target.web_path
+        settings,
+        runner,
+        sha,
+        ship_web_path=target.web_path,
+        logic_override=owner_words,
     )
     print(format_release_summary(report, include_approval_hint=True), flush=True)
     if not report.passed:
@@ -1519,6 +1549,9 @@ def ship_preview(settings: Settings, runner: Runner, *, commit: str) -> int:
         save_ship_preview(settings.stage_state_dir, preview)
     except ShipStateError as exc:
         raise ShipError(str(exc)) from exc
+    # Keep a pass here: the server lists only its newest runs, and approval can come later.
+    if report.logic is not None and report.logic.passed:
+        _record_logic_check(settings, report)
     return 3
 
 
@@ -1528,12 +1561,14 @@ def ship_approved(
     *,
     commit: str,
     approval_text: str,
+    logic_override: str | None = None,
     clock: Clock | None = None,
 ) -> int:
     """Re-verify gate and preview, then release ``commit`` to production."""
     target = build_production_target(settings)
     validated_commit = _validate_commit(commit)
     cleaned_approval = _validate_text(approval_text, flag="--approved")
+    owner_words = _validate_logic_override(logic_override)
     try:
         sha = resolve_commit(runner, settings.mayos_path, validated_commit)
     except CommitError as exc:
@@ -1555,7 +1590,11 @@ def ship_approved(
             raise ShipError(str(exc)) from exc
 
         report = evaluate_production_gate(
-            settings, runner, sha, ship_web_path=target.web_path
+            settings,
+            runner,
+            sha,
+            ship_web_path=target.web_path,
+            logic_override=owner_words,
         )
         print(format_release_summary(report, include_approval_hint=False), flush=True)
         if not report.passed:
@@ -1579,6 +1618,7 @@ def ship_approved(
         assert report.old_schema is not None
         assert report.new_schema is not None
 
+        _record_logic_check(settings, report)
         delete_ship_preview(settings.stage_state_dir)
         now_iso = utc_now_iso()
         state = ShipState(
@@ -1596,6 +1636,7 @@ def ship_approved(
             approval_time=now_iso,
             tickets=report.ticket_ids,
             known_job_ids=report.known_job_ids,
+            logic_override=report.logic.override if report.logic is not None else None,
         )
         _save_state_or_raise(settings.stage_state_dir, state)
         return _run_release_from_state(
@@ -2122,9 +2163,9 @@ def plan_ship_preview_steps(settings: Settings, *, commit: str) -> list[str]:
             "server_deploy.py) on the server before checking running jobs"
         ),
         (
-            "Run all six production gate checks (origin/master, newer than production, "
+            "Run all seven production gate checks (origin/master, newer than production, "
             "full GitHub checks, matching staging run, kept web build, clean checkouts "
-            "and no running server deploy job)"
+            "and no running server deploy job, passed logic check)"
         ),
         (
             "Build and print the release summary (commits, tickets, changed packages, "

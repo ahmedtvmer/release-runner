@@ -41,6 +41,10 @@ STALL_CPU_MIN_RATIO = 0.02  # 2% of one CPU core
 MAX_FINISHED_IN_LIST = 10
 MAX_FAILURE_LINE_CHARS = 300
 MAX_REASON_LINE_CHARS = 300
+MAX_REPORT_NOTES = 20
+MAX_REPORT_TRANSCRIPTS = 10
+MAX_NOTE_CHARS = 500
+MAX_TRANSCRIPT_CHARS = 6000
 RETENTION_FINISHED_DAYS = 14
 RETENTION_INCOMING_HOURS = 24
 RETENTION_CORRUPT_RUN_HOURS = 24
@@ -101,6 +105,15 @@ def _last_line(report: Any) -> str:
     return lines[-1][:MAX_MESSAGE_CHARS]
 
 
+def _emit_reported_texts(report: Any, nodeid: str, outcome: str) -> None:
+    """Pass on what a test recorded with ``record_property`` for release-runner."""
+    for name, value in getattr(report, "user_properties", None) or []:
+        if name == "rr_note" and outcome == "passed":
+            _emit({"event": "note", "nodeid": nodeid, "text": str(value)})
+        elif name == "rr_transcript" and outcome == "failed":
+            _emit({"event": "transcript", "nodeid": nodeid, "text": str(value)})
+
+
 def pytest_sessionstart(session: Any) -> None:
     _emit({"event": "session_start"})
 
@@ -123,6 +136,7 @@ def pytest_runtest_logreport(report: Any) -> None:
                 "message": _last_line(report) if outcome == "failed" else "",
             }
         )
+        _emit_reported_texts(report, nodeid, outcome)
     elif when == "setup":
         if outcome == "failed":
             _emit(
@@ -714,6 +728,8 @@ class RunProgress:
     done: int = 0
     total: int | None = None
     failures: list[str] = field(default_factory=list)
+    notes: list[dict[str, str]] = field(default_factory=list)
+    transcripts: list[dict[str, str]] = field(default_factory=list)
     last_test: str | None = None
     exit_status: int | None = None
 
@@ -759,6 +775,9 @@ class PytestEventTracker:
                     self.progress.failures.append(line)
                     new_failures.append(line)
                 changed = True
+            elif kind in {"note", "transcript"}:
+                self._keep_text(str(kind), event)
+                changed = True
             elif kind in {"teardown_error", "collect_error"}:
                 self.progress.session_started = True
                 nodeid = str(event.get("nodeid", ""))
@@ -774,6 +793,19 @@ class PytestEventTracker:
                     self.progress.exit_status = status
                 changed = True
         return changed, new_failures
+
+    def _keep_text(self, kind: str, event: dict[str, Any]) -> None:
+        if kind == "note":
+            kept, max_items, max_chars = self.progress.notes, MAX_REPORT_NOTES, MAX_NOTE_CHARS
+        else:
+            kept, max_items, max_chars = (
+                self.progress.transcripts,
+                MAX_REPORT_TRANSCRIPTS,
+                MAX_TRANSCRIPT_CHARS,
+            )
+        if len(kept) < max_items:
+            text = str(event.get("text", ""))[:max_chars]
+            kept.append({"test": str(event.get("nodeid", "")), "text": text})
 
 
 class FlutterEventTracker:
@@ -988,6 +1020,8 @@ class QueueStore:
             "done": int(state.get("done", 0)),
             "total": state.get("total"),
             "failures": list(state.get("failures", [])),
+            "notes": list(state.get("notes", [])),
+            "transcripts": list(state.get("transcripts", [])),
             "last_test": state.get("last_test"),
             "waiting_for": state.get("waiting_for"),
         }
@@ -1554,6 +1588,8 @@ class QueueWorker:
                     latest["done"] = tracker.progress.done
                     latest["total"] = tracker.progress.total
                     latest["failures"] = list(tracker.progress.failures)
+                    latest["notes"] = list(tracker.progress.notes)
+                    latest["transcripts"] = list(tracker.progress.transcripts)
                     latest["last_test"] = tracker.progress.last_test
                     latest["clean"] = clean_ok
                     if resolved_image:
@@ -1585,6 +1621,8 @@ class QueueWorker:
         state["done"] = progress.done
         state["total"] = progress.total
         state["failures"] = list(progress.failures)
+        state["notes"] = list(progress.notes)
+        state["transcripts"] = list(progress.transcripts)
         state["last_test"] = progress.last_test
         with file_lock(self.store.queue_lock_path):
             self.store.write_state(run_id, state)

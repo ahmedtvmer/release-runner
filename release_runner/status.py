@@ -9,11 +9,23 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from release_runner.commits import GIT_TIMEOUT_SECONDS
 from release_runner.config import DEFAULT_TEST_QUEUE_PATH, Settings
-from release_runner.release_log import ReleaseEntry, ReleaseLogError, read_last_entry
-from release_runner.runner import Runner, quote_remote_path, run_mayos_script, run_ssh
+from release_runner.release_log import (
+    ReleaseEntry,
+    ReleaseLogError,
+    read_entries,
+    read_last_entry,
+)
+from release_runner.runner import Runner, quote_remote_path, run_git, run_mayos_script, run_ssh
 from release_runner.ship_state import ShipStateError, load_ship_state, ship_state_path
-from release_runner.stage_state import StageStateError, load_stage_state, state_file_path
+from release_runner.stage_state import (
+    RELEASED_UNREVIEWED,
+    StageStateError,
+    load_stage_state,
+    staging_off_next_step,
+    state_file_path,
+)
 
 HTTP_TIMEOUT_SECONDS = 4.0
 SCRIPT_TIMEOUT_SECONDS = 8.0
@@ -132,11 +144,13 @@ class QueueStatus:
 class StageReviewStatus:
     """Local staging review state and queue summary from ``staging.json``."""
 
-    state: str  # "waiting_for_check", "free", "none", or "unknown"
+    # "waiting_for_check", "released_unreviewed", "free", "none", or "unknown"
+    state: str
     commit: str | None = None
     since: str | None = None
     queue_count: int = 0
     queued_commits: tuple[str, ...] = ()
+    next_step: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -145,6 +159,7 @@ class StageReviewStatus:
             "since": self.since,
             "queue_count": self.queue_count,
             "queued_commits": list(self.queued_commits),
+            "next_step": self.next_step,
         }
 
 
@@ -210,6 +225,11 @@ class StatusReport:
             f"  match:         {_format_match(self.staging.match)}",
             f"  switches off:  {_format_switches_off(self.staging)}",
             f"  review:        {_format_stage_review(self.stage_review)}",
+            *(
+                [f"  next step:     {self.stage_review.next_step}"]
+                if self.stage_review.next_step
+                else []
+            ),
             f"  stage queue:   {_format_stage_queue(self.stage_review)}",
             f"Server test lock: {_format_lock(self.test_lock)}",
             f"Test queue:       {_format_queue(self.test_queue)}",
@@ -247,6 +267,8 @@ def _format_stage_review(review: StageReviewStatus) -> str:
         since = review.since or "unknown"
         commit = review.commit or "unknown"
         return f"waiting for check since {since}, {commit}"
+    if review.state == RELEASED_UNREVIEWED:
+        return f"{review.commit or 'unknown'} was released without a review; staging is free"
     return review.state
 
 
@@ -336,7 +358,56 @@ def fetch_commit(runner: Runner, url: str) -> str | None:
     return None
 
 
-def _read_stage_review(settings: Settings) -> StageReviewStatus:
+def _production_contains(runner: Runner, settings: Settings, live: str, commit: str) -> bool:
+    if commits_match(live, commit) is True:
+        return True
+    res = run_git(
+        runner,
+        ["merge-base", "--is-ancestor", commit, live],
+        cwd=settings.mayos_path,
+        timeout=GIT_TIMEOUT_SECONDS,
+    )
+    return res.returncode == 0 and not res.timed_out
+
+
+def is_released(
+    settings: Settings,
+    runner: Runner,
+    commit: str,
+    *,
+    prod_server: str | None,
+    prod_web: str | None,
+) -> bool:
+    """Return True when production runs ``commit`` (or a later version that includes it).
+
+    What production answers decides. Only when it cannot be read does the last finished
+    entry in the release log count, so a version that was rolled back is not "released".
+    """
+    if prod_server is not None and prod_web is not None:
+        return all(
+            _production_contains(runner, settings, live, commit)
+            for live in (prod_server, prod_web)
+        )
+    try:
+        entries = read_entries(settings.release_log_path)
+    except ReleaseLogError:
+        return False
+    finished = [e for e in entries if e.result in {"released", "rolled_back"}]
+    return (
+        bool(finished)
+        and finished[-1].result == "released"
+        and commits_match(finished[-1].commit, commit) is True
+    )
+
+
+def _read_stage_review(
+    settings: Settings,
+    runner: Runner,
+    *,
+    prod_server: str | None,
+    prod_web: str | None,
+    staging_state: str,
+) -> StageReviewStatus:
     path = state_file_path(settings.stage_state_dir)
     if not path.exists():
         return StageReviewStatus(state="none")
@@ -352,13 +423,33 @@ def _read_stage_review(settings: Settings) -> StageReviewStatus:
             queue_count=len(queued),
             queued_commits=queued,
         )
-    if state.current.state == "waiting_for_check":
+    waiting = state.current.state == "waiting_for_check"
+    if state.current.state == RELEASED_UNREVIEWED or (
+        waiting
+        and is_released(
+            settings,
+            runner,
+            state.current.commit,
+            prod_server=prod_server,
+            prod_web=prod_web,
+        )
+    ):
+        return StageReviewStatus(
+            state=RELEASED_UNREVIEWED,
+            commit=state.current.commit[:8],
+            queue_count=len(queued),
+            queued_commits=queued,
+        )
+    if waiting:
         return StageReviewStatus(
             state="waiting_for_check",
             commit=state.current.commit[:8],
             since=state.current.deployed_at or state.current.started_at,
             queue_count=len(queued),
             queued_commits=queued,
+            next_step=(
+                staging_off_next_step(state.current.commit) if staging_state == "off" else None
+            ),
         )
     return StageReviewStatus(
         state="free",
@@ -643,7 +734,13 @@ def collect_status(settings: Settings, runner: Runner) -> StatusReport:
         staging_state, staging_switches_off = stg_status_fut.result()
         test_lock, disk, test_queue = ssh_fut.result()
 
-    stage_review = _read_stage_review(settings)
+    stage_review = _read_stage_review(
+        settings,
+        runner,
+        prod_server=prod_server,
+        prod_web=prod_web,
+        staging_state=staging_state,
+    )
     release_in_progress = _read_ship_operation(settings)
 
     last_release: ReleaseEntry | None = None
