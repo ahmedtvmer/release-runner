@@ -174,6 +174,7 @@ class ShipState:
     web_failed_logged: bool = False
     known_job_ids: tuple[str, ...] = ()
     fail_mode: str | None = None
+    logic_override: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -198,6 +199,7 @@ class ShipState:
             "web_failed_logged": self.web_failed_logged,
             "known_job_ids": list(self.known_job_ids),
             "fail_mode": self.fail_mode,
+            "logic_override": self.logic_override,
         }
 
     @classmethod
@@ -253,6 +255,7 @@ class ShipState:
             web_failed_logged=web_failed_logged,
             known_job_ids=tuple(raw_known),
             fail_mode=fail_mode,
+            logic_override=_optional_str(data, "logic_override", ctx),
         )
 
 

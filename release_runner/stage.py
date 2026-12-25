@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import sys
 from collections.abc import Callable
+from dataclasses import replace
 from pathlib import Path
 
 from release_runner.checklist import create_checklist, parse_tickets_arg
@@ -33,12 +34,19 @@ from release_runner.config import (
     STAGE_WEB_BRANCH_RE,
     Settings,
 )
+from release_runner.logic_checks import (
+    LogicCheckError,
+    check_logic,
+    record_logic_check,
+    validate_override,
+)
 from release_runner.runner import (
     Runner,
     run_mayos_script,
 )
 from release_runner.stage_checks import check_stage_gate
 from release_runner.stage_state import (
+    RELEASED_UNREVIEWED,
     StageCurrent,
     StageLock,
     StageLockError,
@@ -50,12 +58,14 @@ from release_runner.stage_state import (
     load_stage_state,
     remove_commits_from_queue,
     save_stage_state,
+    staging_off_next_step,
     utc_now_iso,
 )
 from release_runner.status import (
     SCRIPT_TIMEOUT_SECONDS,
     commits_match,
     fetch_commit,
+    is_released,
     parse_staging_status,
 )
 from release_runner.test_queue import LABEL_RE, Clock, SystemClock
@@ -238,6 +248,51 @@ def _handle_deploy_failure(
     return 1
 
 
+def _settle_released_version(settings: Settings, runner: Runner, state: StageState) -> StageState:
+    """Free staging when the version waiting for a check is already on production.
+
+    It is recorded as released without a review, never as reviewed.
+    """
+    current = state.current
+    if current is None or current.state != "waiting_for_check":
+        return state
+    prod_server = fetch_commit(runner, f"{settings.prod_api_url}/readyz")
+    prod_web = fetch_commit(runner, f"{settings.prod_web_url}/app/build.json")
+    if not is_released(
+        settings, runner, current.commit, prod_server=prod_server, prod_web=prod_web
+    ):
+        return state
+
+    settled = replace(state, current=replace(current, state=RELEASED_UNREVIEWED))
+    try:
+        save_stage_state(settings.stage_state_dir, settled)
+        append_stage_log(
+            settings.stage_state_dir,
+            event=RELEASED_UNREVIEWED,
+            commit=current.commit,
+            label=current.label,
+        )
+    except StageStateError as exc:
+        raise StageError(str(exc)) from exc
+    print(
+        f"{current.commit[:8]} ({current.label}) is already on production. "
+        "Recorded as released without a review; staging is free.",
+        flush=True,
+    )
+    return settled
+
+
+def _staging_is_off(runner: Runner, server_path: Path) -> bool:
+    res = run_mayos_script(
+        runner,
+        server_path,
+        "deploy/deploy_server.sh",
+        ["staging", "status"],
+        timeout=SCRIPT_TIMEOUT_SECONDS,
+    )
+    return res.ok and parse_staging_status(res.stdout)[0] == "off"
+
+
 def stage_commit(
     settings: Settings,
     runner: Runner,
@@ -245,6 +300,7 @@ def stage_commit(
     commit: str,
     label: str | None = None,
     tickets: str | None = None,
+    logic_override: str | None = None,
     clock: Clock | None = None,
     date_str: str | None = None,
 ) -> int:
@@ -254,6 +310,10 @@ def stage_commit(
     validated_tickets = _validate_tickets(tickets)
     if label is not None:
         _validate_label(label)
+    try:
+        owner_words = validate_override(logic_override)
+    except LogicCheckError as exc:
+        raise StageError(str(exc)) from exc
 
     try:
         sha = resolve_commit(runner, settings.mayos_path, validated_commit)
@@ -262,13 +322,17 @@ def stage_commit(
 
     # Gate runs before locking or queueing.
     gate = check_stage_gate(settings, runner, sha)
-    for warning in gate.warnings:
+    logic = check_logic(settings, runner, sha, override=owner_words)
+    for warning in (*gate.warnings, *logic.warnings):
         print(f"Warning: {warning}", file=sys.stderr, flush=True)
-    for note in gate.notes:
+    for note in (*gate.notes, *logic.notes):
         print(note, flush=True)
-    if not gate.passed:
+    failures = list(gate.failures)
+    if not logic.allowed:
+        failures.append(str(logic.failure))
+    if failures:
         lines = [f"Commit {sha[:8]} is not ready for staging:"]
-        lines.extend(f"  - {item}" for item in gate.failures)
+        lines.extend(f"  - {item}" for item in failures)
         raise StageError("\n".join(lines))
 
     active_clock = clock or SystemClock()
@@ -284,6 +348,11 @@ def stage_commit(
             state = load_stage_state(settings.stage_state_dir)
         except StageStateError as exc:
             raise StageError(str(exc)) from exc
+        try:
+            record_logic_check(settings, sha, logic, command="stage")
+        except StageStateError as exc:
+            raise StageError(str(exc)) from exc
+        state = _settle_released_version(settings, runner, state)
 
         if label is not None:
             resolved_label = label
@@ -314,6 +383,8 @@ def stage_commit(
                     f"Staging is waiting for check on {state.current.commit[:8]} "
                     f"({state.current.label}) since {since}."
                 )
+                if _staging_is_off(runner, server_path):
+                    print(staging_off_next_step(state.current.commit))
                 return 3
         else:
             if state.current is not None and state.current.state == "deploying":
@@ -730,6 +801,7 @@ def plan_stage_commit_steps(
             f"{settings.check_full_python}), falling back to server queue or identical-app "
             "ancestor when allowed"
         ),
+        f"Require a passed logic check ({settings.logic_check_test}) on {validated_commit}",
         (
             f"Acquire exclusive lock {settings.stage_state_dir / 'staging.lock'} "
             "and check staging.json and queue order"

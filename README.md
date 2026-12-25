@@ -94,12 +94,13 @@ release-runner test resume
 
 Deploys one green commit to MAYOS staging (both server and web), guards a staged version while it waits for the owner's check, and writes an HTML test checklist. MAYOS's own `deploy/deploy_server.sh` and `scripts/deploy_web.sh` still work by hand whenever you want to run them directly.
 
-Before deploying, `stage <commit>` checks all four green-gate rules (and lists every rule that fails):
+Before deploying, `stage <commit>` checks all five green-gate rules (and lists every rule that fails):
 
 1. **Image test**: GitHub check `check_image` is green on the commit.
 2. **Lint**: GitHub check `check_lint` is green on the commit.
 3. **App tests**: GitHub check `check_app` is green on the commit, or (when missing on the commit) green on a recent ancestor with identical `mobile/` and `.github/workflows/mobile.yml`, or (when missing/pending) covered by a passed full `app` run for this commit in the server test queue. A red check on the commit always refuses.
 4. **Tests for the changed code**: GitHub check `check_full_python` is green on the commit, or (when missing/pending) all changed files since production are docs/mobile/markdown only, or passed `python` server queue runs for this commit cover every changed `tests/**/test_*.py` file as a whole file (a `full` run covers everything; a `::` entry does not cover its file). A red check on the commit always refuses.
+5. **Logic check**: a finished server queue run of `logic_check_test` passed on exactly this commit (see [Logic check](#logic-check)).
 
 Usage:
 
@@ -116,7 +117,15 @@ release-runner stage --reviewed problem --note "Login button misaligned"
 
 # Remove a queued commit (7+ character prefix)
 release-runner stage --drop a1b2c3d
+
+# Continue although the logic check has not passed (the owner's words are recorded)
+release-runner stage a1b2c3d --skip-logic-check "Known wording problem, fixed next week"
 ```
+
+What happens to a version that is waiting for the owner's check:
+
+- **It is released to production first**: it no longer blocks staging. The next `stage <commit>` records it as `released_unreviewed` (never as reviewed) and continues. Production must run that version or a later one that includes it, on both server and web; when production cannot be read, the last finished release in the release log decides. A version that was rolled back still waits.
+- **Staging switches off first**: the version still waits. `status` and `stage` say that staging is off, and print the command that switches it on again with the same version and the command that records a check you already did.
 
 Exit codes for `release-runner stage`:
 
@@ -134,6 +143,7 @@ Optional settings in `config.toml` for `stage` (missing required ones are named 
 - `checklist_dir`: local folder where `staging-<label>-<YYYY-MM-DD>.html` files are written.
 - `stage_state_dir`: local folder for `staging.json`, `staging-log.jsonl`, and `staging.lock` (default: `"~/.local/state/release-runner"`).
 - `stage_web_branch`: branch passed as `PAGES_BRANCH` to `scripts/deploy_web.sh` (default: `"staging"`; `main` and `production` are forbidden).
+- `logic_check_test`: MAYOS test file used for the logic check of both `stage` and `ship` (default: `"tests/test_player_check.py"`).
 - `check_image`, `check_app`, `check_lint`, `check_full_python`: GitHub check names (defaults: `"Production Image Smoke Test"`, `"Mobile Tests"`, `"Lint"`, `"Unit, Concurrency & Telemetry Tests"`).
 
 Setting up the two stage checkouts:
@@ -142,11 +152,27 @@ Setting up the two stage checkouts:
 - Keep both checkouts clean; `stage` refuses if either checkout has uncommitted changes, detaches them to the target commit during deploy, and puts them back afterwards.
 - Place any local env file or licensed build inputs that `deploy/deploy_server.sh` or `scripts/deploy_web.sh` need inside those dedicated checkouts (ignored by git so `git status --porcelain` stays clean).
 
+### Logic check
+
+Green tests show that the code runs; they do not show that MAYOS answers correctly. MAYOS therefore has a test file that uses it like a made-up Player and compares what it says with independent calculations. The conversations, the made-up Players and the rules live in MAYOS. release-runner only requires that file to have passed on the exact commit, for `stage` and again for `ship`:
+
+```bash
+release-runner test run a1b2c3d tests/test_player_check.py --label logic --wait
+```
+
+- The newest finished run that covers the whole file decides (a `full` Python run also counts). A GitHub check never counts.
+- A run only counts when it reports what it checked, including how many conversations it skipped. That sentence is shown in the gate output and the release summary.
+- When a conversation fails, `stage`, `ship` and `test show <id>` print the whole failing conversation and the rule it broke.
+- A pass is also kept in `staging-log.jsonl`, because the server lists only its newest finished runs.
+- `--skip-logic-check "<owner's words>"` continues anyway. The failure is still printed, and the words are recorded in `staging-log.jsonl` (`logic_check_override`) and, for a release, in `releases.jsonl` (`logic_override`). An override for `stage` does not apply to `ship`.
+
+A MAYOS test reports to release-runner with pytest's `record_property`: `rr_note` (a short result sentence, from a passed test) and `rr_transcript` (the conversation, from a failed test).
+
 ### `release-runner ship`
 
 Releases a checked commit to production in two explicit steps (preview, then owner approval), watches container health and live endpoints for five minutes, and rolls back automatically if a post-deploy check fails and the ledger schema did not rise. MAYOS's own `deploy/deploy_server.sh` and `scripts/deploy_web.sh` still work by hand whenever you want to run them directly.
 
-Before releasing, `ship <commit>` checks all six production gate rules (and lists every rule that fails):
+Before releasing, `ship <commit>` checks all seven production gate rules (and lists every rule that fails):
 
 1. **On master**: fetches `origin/master` and checks that the commit is an ancestor of (or equal to) `origin/master`.
 2. **Newer than production**: reads production's live server (`/readyz`) and web (`build.json`) commits, resolves them to 40-character hashes, and checks that production's server commit is a strict ancestor of the new commit.
@@ -154,6 +180,7 @@ Before releasing, `ship <commit>` checks all six production gate rules (and list
 4. **Staging ran the same code**: `staging-log.jsonl` contains a `staged` event whose server and web commits matched, for this commit or an earlier commit differing only in non-production files (`docs/`, `tests/`, `.github/`, `.claude/`, `*.md`). A later `reviewed` event with `problem` refuses with its note; an unreviewed staging run is shown in the summary without refusing.
 5. **Web can go back**: the kept web build of production's current web commit exists in `<ship_web_path>/mobile/build/releases/main/<commit>/app`.
 6. **Clean checkouts and no running release job**: both `mayos_path` and `ship_web_path` are clean, and no detached deploy job is currently running on the server.
+7. **Logic check**: a finished server queue run of `logic_check_test` passed on exactly this commit (see [Logic check](#logic-check)).
 
 Usage:
 

@@ -43,7 +43,13 @@ from release_runner.stage_state import (
     log_file_path,
     save_stage_state,
 )
-from tests.fakes import FakeRunner, RecordedHttp
+from tests.fakes import (
+    FakeRunner,
+    RecordedHttp,
+    is_queue_list,
+    logic_run,
+    queue_list_result,
+)
 
 SHA_OLD = "1111111111111111111111111111111111111111"
 SHA_NEW = "2222222222222222222222222222222222222222"
@@ -180,6 +186,7 @@ class ShipScenario:
         detach_interrupt: bool = False,
         pushed: bool = True,
         install_fails: bool = False,
+        queue_runs: list[dict[str, Any]] | None = None,
     ) -> None:
         self.settings = settings
         self.is_staging = is_staging
@@ -208,6 +215,7 @@ class ShipScenario:
         self.detach_interrupt = detach_interrupt
         self.pushed = pushed
         self.install_fails = install_fails
+        self.queue_runs = [logic_run(SHA_NEW)] if queue_runs is None else queue_runs
         self.deploy_script_installed = False
         self.events: list[str] = []
         self.health_calls = 0
@@ -335,6 +343,9 @@ class ShipScenario:
 
         if argv[0] == "scp":
             return CommandResult(argv=argv, returncode=0)
+
+        if is_queue_list(argv):
+            return queue_list_result(argv, self.queue_runs)
 
         if argv[0] == "ssh":
             remote = argv[-1]

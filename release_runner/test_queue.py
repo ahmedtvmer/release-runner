@@ -711,6 +711,11 @@ def format_run_details(view: Mapping[str, Any]) -> str:
         lines.append(f"Failures ({len(failures)}):")
         for failure in failures:
             lines.append(f"  {failure}")
+    for note in view.get("notes") or []:
+        lines.append(f"Note: {note.get('text')}")
+    for transcript in view.get("transcripts") or []:
+        lines.append(f"What happened in {transcript.get('test')}:")
+        lines.extend(f"  {line}" for line in str(transcript.get("text") or "").splitlines())
     return "\n".join(lines)
 
 

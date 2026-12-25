@@ -30,6 +30,7 @@ class ReleaseEntry:
     server_commit: str | None = None
     web_commit: str | None = None
     reason: str | None = None
+    logic_override: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -46,6 +47,7 @@ class ReleaseEntry:
             "server_commit": self.server_commit,
             "web_commit": self.web_commit,
             "reason": self.reason,
+            "logic_override": self.logic_override,
         }
 
     @classmethod
@@ -69,6 +71,7 @@ class ReleaseEntry:
             "server_commit",
             "web_commit",
             "reason",
+            "logic_override",
         ):
             val = data.get(field_name)
             if val is not None and not isinstance(val, str):
@@ -97,6 +100,7 @@ class ReleaseEntry:
             server_commit=optional_strings["server_commit"],
             web_commit=optional_strings["web_commit"],
             reason=optional_strings["reason"],
+            logic_override=optional_strings["logic_override"],
         )
 
 

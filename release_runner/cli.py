@@ -218,6 +218,14 @@ def build_parser() -> argparse.ArgumentParser:
         help="Remove a queued commit from the staging queue (7+ hex prefix).",
     )
 
+    stage_parser.add_argument(
+        "--skip-logic-check",
+        default=None,
+        metavar="TEXT",
+        dest="logic_override",
+        help="Owner's own words for continuing although the logic check has not passed (recorded).",
+    )
+
     ship_parser = subparsers.add_parser(
         "ship",
         parents=[shared],
@@ -251,6 +259,14 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         dest="fail_mode",
         help="Inject a deliberate failure during --rehearse (web or health).",
+    )
+
+    ship_parser.add_argument(
+        "--skip-logic-check",
+        default=None,
+        metavar="TEXT",
+        dest="logic_override",
+        help="Owner's own words for continuing although the logic check has not passed (recorded).",
     )
 
     rollback_parser = subparsers.add_parser(
@@ -400,6 +416,8 @@ def _handle_stage(
         raise StageError("--note is only valid with --reviewed.")
     if (args.label is not None or args.tickets is not None) and args.commit is None:
         raise StageError("--label and --tickets are only valid when staging a <commit>.")
+    if args.logic_override is not None and args.commit is None:
+        raise StageError("--skip-logic-check is only valid when staging a <commit>.")
 
     dry_run = bool(getattr(args, "dry_run", False))
 
@@ -429,6 +447,7 @@ def _handle_stage(
         commit=args.commit,
         label=args.label,
         tickets=args.tickets,
+        logic_override=args.logic_override,
         clock=clock,
     )
 
@@ -456,6 +475,8 @@ def _handle_ship(
             raise ShipError("--approved cannot be combined with --rehearse or --fail.")
         if args.fail_mode is not None and not args.rehearse:
             raise ShipError("--fail is only valid with --rehearse.")
+    if args.logic_override is not None and (args.resume or args.rehearse):
+        raise ShipError("--skip-logic-check cannot be combined with --resume or --rehearse.")
 
     dry_run = bool(getattr(args, "dry_run", False))
 
@@ -489,12 +510,15 @@ def _handle_ship(
             runner,
             commit=args.commit,
             approval_text=args.approved,
+            logic_override=args.logic_override,
             clock=clock,
         )
 
     if dry_run:
         return _print_dry_run("ship", plan_ship_preview_steps(settings, commit=args.commit))
-    return ship_preview(settings, runner, commit=args.commit)
+    return ship_preview(
+        settings, runner, commit=args.commit, logic_override=args.logic_override
+    )
 
 
 def _handle_rollback(

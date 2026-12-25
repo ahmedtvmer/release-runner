@@ -35,6 +35,9 @@ check_app = "Mobile Tests"
 check_lint = "Lint"
 check_full_python = "Unit, Concurrency & Telemetry Tests"
 
+# Optional. MAYOS test file that uses MAYOS like a Player (required to pass by stage and ship)
+logic_check_test = "tests/test_player_check.py"
+
 # Optional production ship and rollback settings
 ship_web_path = "/path/to/MAYOS-ship-web"
 ship_web_shell = ["bash"]

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import ast
-import json
 import re
 from dataclasses import dataclass
 from pathlib import Path
@@ -23,13 +22,14 @@ from release_runner.checkouts import (
 from release_runner.commits import GIT_TIMEOUT_SECONDS, CommitError, resolve_commit
 from release_runner.config import Settings
 from release_runner.deploy_client import DeployJobError, install_deploy_scripts, list_jobs
+from release_runner.logic_checks import OVERRIDE_FLAG, LogicCheckOutcome, check_logic
 from release_runner.runner import Runner, run_git
 from release_runner.stage_checks import (
     evaluate_check_state,
     fetch_check_runs,
     find_identical_app_ancestor,
 )
-from release_runner.stage_state import log_file_path
+from release_runner.stage_state import read_stage_log
 from release_runner.status import commits_match, fetch_commit
 
 MASTER_FETCH_REFSPEC = "+refs/heads/master:refs/remotes/origin/master"
@@ -76,6 +76,7 @@ class ReleaseReport:
     new_schema: int | None = None
     staging_match: StagingMatch | None = None
     known_job_ids: tuple[str, ...] = ()
+    logic: LogicCheckOutcome | None = None
     notes: tuple[str, ...] = ()
     failures: tuple[str, ...] = ()
 
@@ -248,43 +249,13 @@ def read_ledger_schema_version(
     return version, None
 
 
-def _read_staging_log(state_dir: Path) -> tuple[list[dict[str, Any]] | None, str | None]:
-    path = log_file_path(state_dir)
-    if not path.exists():
-        return [], None
-    try:
-        lines = path.read_text(encoding="utf-8").splitlines()
-    except OSError as exc:
-        return None, f"could not read {path}: {exc}"
-
-    events: list[dict[str, Any]] = []
-    for line_no, raw_line in enumerate(lines, start=1):
-        stripped = raw_line.strip()
-        if not stripped:
-            continue
-        try:
-            payload = json.loads(stripped)
-        except json.JSONDecodeError as exc:
-            return None, f"malformed JSON on line {line_no} of {path}: {exc}"
-        if not isinstance(payload, dict):
-            return None, f"line {line_no} of {path} must be a JSON object"
-        event_name = payload.get("event")
-        commit_val = payload.get("commit")
-        if not isinstance(event_name, str) or not event_name.strip():
-            return None, f"line {line_no} of {path} is missing a valid 'event'"
-        if not isinstance(commit_val, str) or not commit_val.strip():
-            return None, f"line {line_no} of {path} is missing a valid 'commit'"
-        events.append(payload)
-    return events, None
-
-
 def _check_staging_history(
     settings: Settings,
     runner: Runner,
     sha: str,
 ) -> tuple[StagingMatch | None, str | None]:
     """Check gate rule 4 against ``staging-log.jsonl``."""
-    events, read_err = _read_staging_log(settings.stage_state_dir)
+    events, read_err = read_stage_log(settings.stage_state_dir)
     if events is None:
         return None, f"Staging ran the same code: {read_err}."
 
@@ -442,8 +413,9 @@ def evaluate_production_gate(
     sha: str,
     *,
     ship_web_path: Path,
+    logic_override: str | None = None,
 ) -> ReleaseReport:
-    """Run all six production gate rules and build the release summary report."""
+    """Run all seven production gate rules and build the release summary report."""
     failures: list[str] = []
     notes: list[str] = []
 
@@ -526,6 +498,13 @@ def evaluate_production_gate(
                 f"No running release job: release job(s) still running on the server ({ids})."
             )
 
+    # Rule 7: MAYOS answers made-up Players correctly on exactly this commit
+    logic = check_logic(settings, runner, sha, override=logic_override)
+    notes.extend(logic.warnings)
+    notes.extend(logic.notes)
+    if not logic.allowed:
+        failures.append(str(logic.failure))
+
     # Summary parts: tickets, packages, ledger schema
     tickets: list[tuple[int, str]] = []
     ticket_warnings: list[str] = []
@@ -567,6 +546,7 @@ def evaluate_production_gate(
         new_schema=new_schema,
         staging_match=staging_match,
         known_job_ids=known_job_ids,
+        logic=logic,
         notes=tuple(notes),
         failures=tuple(failures),
     )
@@ -653,8 +633,9 @@ def format_release_summary(
         for item in report.failures:
             lines.append(f"  - {item}")
     elif include_approval_hint:
-        lines.append(
-            f'To release, run: release-runner ship {report.commit} --approved "your approval note"'
-        )
+        command = f'release-runner ship {report.commit} --approved "your approval note"'
+        if report.logic is not None and report.logic.override is not None:
+            command += f' {OVERRIDE_FLAG} "your reason"'
+        lines.append(f"To release, run: {command}")
 
     return "\n".join(lines)
