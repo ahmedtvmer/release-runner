@@ -58,6 +58,9 @@ RESULT_EXIT_CODES: dict[str, int] = {
 }
 
 
+MEAL_CHECK_TEST = "tests/test_meal_check.py"
+
+
 class TestQueueError(Exception):
     """Expected user, validation, git, or remote queue error."""
 
@@ -431,6 +434,19 @@ def _queue_ssh_command(settings: Settings, subcommand_args: Sequence[str]) -> st
 # ---------------------------------------------------------------------------
 
 
+def _food_inputs(settings: Settings, prepared: PreparedRun) -> str | None:
+    """The remote folder with production's food values, only for the Meal check."""
+    if MEAL_CHECK_TEST not in prepared.git_paths:
+        return None
+    if set(prepared.git_paths) != {MEAL_CHECK_TEST}:
+        raise TestQueueError(f"Run {MEAL_CHECK_TEST} on its own, without other test files.")
+    if settings.test_food_inputs_path is None:
+        raise TestQueueError(
+            f"Setting 'test_food_inputs_path' is required to run {MEAL_CHECK_TEST}."
+        )
+    return settings.test_food_inputs_path
+
+
 def run_test_command(
     settings: Settings,
     runner: Runner,
@@ -454,6 +470,7 @@ def run_test_command(
         full=full,
         env=env,
     )
+    food_inputs = _food_inputs(settings, prepared)
 
     try:
         sha = _resolve_commit(runner, settings.mayos_path, prepared.commit_input)
@@ -502,6 +519,8 @@ def run_test_command(
             "image": prepared.image,
             "image_tag_file": prepared.image_tag_file,
         }
+        if food_inputs is not None:
+            request_payload["food_inputs"] = food_inputs
         qdir = quote_remote_path(settings.test_queue_path)
         req_json_arg = shlex.quote(json.dumps(request_payload, separators=(",", ":")))
         enqueue_cmd = (

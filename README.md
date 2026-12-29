@@ -62,6 +62,7 @@ Optional settings in `config.toml` for the test queue:
 - `test_python_image`: Docker image for Python runs (default: `"mayos-api"`). Must include a tag unless `test_python_image_tag_file` is set.
 - `test_python_image_tag_file`: absolute remote path to a file containing `MAYOS_IMAGE_TAG=<tag>`, read on the server when the run starts.
 - `test_app_image`: Docker image for Flutter app runs (required for app runs).
+- `test_food_inputs_path`: absolute remote folder with the food values production releases install from (required to run `tests/test_meal_check.py`). Only that check sees it, read-only, and it runs alone with 3 processors.
 - `test_data_path`: local folder containing private data files not in git (required when `test_extra_files` is non-empty).
 - `test_extra_files`: list of relative file paths inside `test_data_path` to include in Python run archives at the same relative path.
 

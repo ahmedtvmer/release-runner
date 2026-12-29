@@ -63,6 +63,7 @@ def _make_settings(
     test_data_path: Path | None = None,
     test_extra_files: tuple[str, ...] = (),
     test_lock_path: str = "/tmp/mayos-test.lock",
+    test_food_inputs_path: str | None = None,
 ) -> Settings:
     return Settings(
         mayos_path=mayos_path or (tmp_path / "MAYOS"),
@@ -80,6 +81,7 @@ def _make_settings(
         test_app_image=test_app_image,
         test_data_path=test_data_path,
         test_extra_files=test_extra_files,
+        test_food_inputs_path=test_food_inputs_path,
     )
 
 
@@ -1073,3 +1075,42 @@ def test_upload_timeout_progress_message_and_ctrl_c_before_queue(
     )
     assert rc_cancel == 130
     assert "Cancelled. Nothing was queued." in capsys.readouterr().out
+
+
+def _enqueue(settings: Settings, files: list[str]) -> dict[str, Any]:
+    requests: list[dict[str, Any]] = []
+
+    def handler(argv: tuple[str, ...], _cwd: Path | None, _t: float) -> CommandResult:
+        if argv[0] == "git" and "archive" in argv:
+            output = next(item for item in argv if item.startswith("--output="))
+            with tarfile.open(Path(output.removeprefix("--output=")), "w"):
+                pass
+        if argv[0] == "ssh" and "enqueue --request" in argv[-1]:
+            requests.append(_extract_enqueued_request(argv[-1]))
+            view = {"id": RUN_ID, "status": "waiting", "waiting_for": "test lock"}
+            return CommandResult(argv=argv, returncode=0, stdout=json.dumps(view))
+        stdout = f"{SHA_A}\n" if argv[:2] == ("git", "rev-parse") else "PRESENT\n"
+        return CommandResult(argv=argv, returncode=0, stdout=stdout)
+
+    run_test_command(
+        settings,
+        FakeRunner(command_handler=handler),
+        commit="a1b2c3d",
+        files=files,
+        label="meals",
+        owner="alice",
+        full=None,
+        wait=False,
+    )
+    return requests[0]
+
+
+def test_only_the_meal_check_gets_the_food_inputs(tmp_path: Path) -> None:
+    settings = _make_settings(tmp_path, test_food_inputs_path="/srv/food")
+
+    assert _enqueue(settings, ["tests/test_meal_check.py"])["food_inputs"] == "/srv/food"
+    assert "food_inputs" not in _enqueue(settings, ["tests/test_auth.py"])
+    with pytest.raises(TestQueueError, match="on its own"):
+        _enqueue(settings, ["tests/test_meal_check.py", "tests/test_auth.py"])
+    with pytest.raises(TestQueueError, match="test_food_inputs_path"):
+        _enqueue(_make_settings(tmp_path), ["tests/test_meal_check.py"])
