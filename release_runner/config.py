@@ -59,6 +59,7 @@ class Settings:
     test_python_image: str = DEFAULT_TEST_PYTHON_IMAGE
     test_python_image_tag_file: str | None = None
     test_app_image: str | None = None
+    test_food_inputs_path: str | None = None
     test_data_path: Path | None = None
     test_extra_files: tuple[str, ...] = ()
     stage_server_path: Path | None = None
@@ -316,6 +317,14 @@ def load_settings(
             config_path,
         )
 
+    test_food_inputs_path: str | None = None
+    if "test_food_inputs_path" in data:
+        test_food_inputs_path = _validate_absolute_remote_path(
+            _require_string(data, "test_food_inputs_path", config_path),
+            "test_food_inputs_path",
+            config_path,
+        )
+
     test_app_image: str | None = None
     if "test_app_image" in data:
         test_app_image = _validate_docker_image(
@@ -446,6 +455,7 @@ def load_settings(
         test_python_image=test_python_image,
         test_python_image_tag_file=test_python_image_tag_file,
         test_app_image=test_app_image,
+        test_food_inputs_path=test_food_inputs_path,
         test_data_path=test_data_path,
         test_extra_files=test_extra_files,
         stage_server_path=stage_server_path,

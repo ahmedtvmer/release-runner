@@ -52,6 +52,7 @@ DOCKER_CMD_TIMEOUT_SECONDS = 60.0
 DOCKER_CLEANUP_TIMEOUT_SECONDS = 120.0
 
 CONTAINER_CPUS = "2"
+MEAL_CHECK_CPUS = "3"
 CONTAINER_MEMORY_PYTHON = "3g"
 CONTAINER_MEMORY_APP = "5g"
 CONTAINER_NOFILE_ULIMIT = "65536:65536"
@@ -613,6 +614,17 @@ def validate_request(raw: Any) -> dict[str, Any]:
     if image_tag_file is None and not _image_has_tag(image):
         raise QueueError("Request 'image' must include a tag unless 'image_tag_file' is set.")
 
+    food_inputs = raw.get("food_inputs")
+    if food_inputs is not None and (
+        not isinstance(food_inputs, str)
+        or not _is_abs_path(food_inputs)
+        or any(char in food_inputs for char in ":,")
+        or kind != "python"
+    ):
+        raise QueueError(
+            "Request 'food_inputs' must be a plain absolute path, for a Python run."
+        )
+
     return {
         "label": label,
         "owner": owner,
@@ -624,6 +636,7 @@ def validate_request(raw: Any) -> dict[str, Any]:
         "lock_path": lock_path,
         "image": image,
         "image_tag_file": image_tag_file,
+        "food_inputs": food_inputs,
     }
 
 
@@ -1822,13 +1835,14 @@ def _build_docker_run_args(
     memory_limit = (
         CONTAINER_MEMORY_PYTHON if request["kind"] == "python" else CONTAINER_MEMORY_APP
     )
+    food_inputs = request.get("food_inputs")
     args = [
         "--pull",
         "never",
         "--name",
         container_name,
         "--cpus",
-        CONTAINER_CPUS,
+        MEAL_CHECK_CPUS if food_inputs else CONTAINER_CPUS,
         "--memory",
         memory_limit,
         "--ulimit",
@@ -1846,6 +1860,18 @@ def _build_docker_run_args(
         "-e",
         f"MAYOS_BASE_COMMIT={request['commit']}",
     ]
+    if food_inputs:
+        # --mount fails when the folder is missing; -v would create an empty one.
+        args.extend(
+            [
+                "--mount",
+                f"type=bind,source={food_inputs},target=/food-inputs,readonly",
+                "-e",
+                "MAYOS_FOOD_INPUTS=/food-inputs",
+                "-e",
+                "MEAL_CHECK=1",
+            ]
+        )
 
     if request["kind"] == "python":
         test_args = ["tests"] if request["full"] else list(request["tests"])

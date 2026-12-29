@@ -19,6 +19,7 @@ test_queue_path = "~/.release-runner"
 test_python_image = "mayos-api"
 test_python_image_tag_file = "/etc/mayos/image.env"
 test_app_image = "mayos-app:latest"
+test_food_inputs_path = "/srv/mayos-food-inputs"
 test_data_path = "/home/user/mayos-test-data"
 test_extra_files = []
 

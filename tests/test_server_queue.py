@@ -2421,3 +2421,34 @@ def test_deploy_lock_does_not_disturb_already_running_run(tmp_path: Path) -> Non
     assert v2_view["status"] == "waiting"
     assert v2_view["waiting_for"] == "a release"
 
+
+
+def _docker_args(tmp_path: Path, request: dict[str, Any]) -> list[str]:
+    return sq._build_docker_run_args(
+        container_name="rr-meals",
+        request=sq.validate_request(request),
+        image="registry.invalid/mayos:v1",
+        src_dir=tmp_path / "src",
+        tmp_dir=tmp_path / "tmp",
+        report_dir=tmp_path / "report",
+    )
+
+
+def test_food_inputs_are_mounted_read_only_with_three_processors(tmp_path: Path) -> None:
+    request = _base_request(tmp_path)
+    usual = _docker_args(tmp_path, request)
+    assert "--mount" not in usual and "MEAL_CHECK=1" not in usual
+    assert usual[usual.index("--cpus") + 1] == "2"
+
+    args = _docker_args(tmp_path, {**request, "food_inputs": "/srv/food"})
+    mount = args[args.index("--mount") + 1]
+    assert mount == "type=bind,source=/srv/food,target=/food-inputs,readonly"
+    assert "MEAL_CHECK=1" in args and "MAYOS_FOOD_INPUTS=/food-inputs" in args
+    assert args[args.index("--cpus") + 1] == "3"
+    assert args.index("--mount") < args.index("registry.invalid/mayos:v1")
+
+
+@pytest.mark.parametrize("path", ["food", "/srv/../etc", "/srv/a:/b", "/srv/a,b", 3])
+def test_unsafe_food_inputs_are_refused(tmp_path: Path, path: object) -> None:
+    with pytest.raises(sq.QueueError, match="food_inputs"):
+        sq.validate_request({**_base_request(tmp_path), "food_inputs": path})
